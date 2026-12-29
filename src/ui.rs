@@ -210,14 +210,29 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     // Show the engine's own placement breakdown (static/est_free/floor/...)
     // so a VRAM refusal names its numbers instead of leaving us guessing.
     let plan_detail: Vec<Line> = app.plan.as_ref().map_or(Vec::new(), |p| {
-        p.raw
-            .lines()
-            .filter(|l| {
-                l.contains("static=") || l.contains("est_free=") || l.contains("shortfall=") || l.contains("GPU Memory Plan")
-            })
-            .take(6)
-            .map(|l| Line::from(l.trim().to_string()))
-            .collect()
+        let mut detail: Vec<Line> = Vec::new();
+        // The gpu[0]: line is wider than the pane; surface the numbers that
+        // decide feasibility as one short line instead.
+        let mut seen = Vec::new();
+        for key in ["est_free=", "floor=", "kv_init=", "scratch="] {
+            if let Some(idx) = p.raw.find(key) {
+                let rest = &p.raw[idx..];
+                if let Some(tok) = rest.split_whitespace().next() {
+                    seen.push(tok.to_string());
+                }
+            }
+        }
+        if !seen.is_empty() {
+            detail.push(Line::from(format!("engine saw: {}", seen.join(" "))));
+        }
+        detail.extend(
+            p.raw
+                .lines()
+                .filter(|l| l.contains("static=") || l.contains("shortfall=") || l.contains("GPU Memory Plan"))
+                .take(4)
+                .map(|l| Line::from(l.trim().to_string())),
+        );
+        detail
     });
     let health_line = format!(
         "ready={} model={} kv={} drafter={} waiting={:?} running={:?}",
