@@ -3,9 +3,12 @@
 use crate::gpu::GpuInfo;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Form {
@@ -246,12 +249,27 @@ pub fn run_plan(exe: &str, form: &Form, supported: Option<&[String]>) -> PlanRes
 }
 
 pub struct RunningChild {
-    pub child: Child,
     pub pid: u32,
     pub started: Instant,
+    pub stop: Arc<AtomicBool>,
+    pub kill_tx: Sender<()>,
+    pub watcher: Option<JoinHandle<()>>,
 }
 
-pub fn spawn_serve(exe: &str, form: &Form, supported: Option<&[String]>, log_tx: Sender<String>) -> std::io::Result<RunningChild> {
+impl RunningChild {
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.kill_tx.send(());
+    }
+}
+
+pub fn spawn_serve(
+    exe: &str,
+    form: &Form,
+    supported: Option<&[String]>,
+    log_tx: Sender<String>,
+    msg_tx: Sender<crate::app::Msg>,
+) -> std::io::Result<RunningChild> {
     let mut cmd = Command::new(exe);
     cmd.arg("serve").args(serve_argv(form, supported)).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -273,12 +291,49 @@ pub fn spawn_serve(exe: &str, form: &Form, supported: Option<&[String]>, log_tx:
             }
         });
     }
-    Ok(RunningChild { child, pid, started: Instant::now() })
+    // Exit watcher: the child can die on its own (bad args, OOM, crash).
+    // Without this the UI keeps claiming "running" over a corpse.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_app = Arc::clone(&stop);
+    let (kill_tx, kill_rx) = channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            match kill_rx.try_recv() {
+                Ok(()) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(_) => return,
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = msg_tx.send(crate::app::Msg::ChildExit(status.code().unwrap_or(-1)));
+                    return;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(300)),
+                Err(_) => {
+                    let _ = msg_tx.send(crate::app::Msg::ChildExit(-1));
+                    return;
+                }
+            }
+        }
+    });
+    Ok(RunningChild { pid, started: Instant::now(), stop: stop_for_app, kill_tx, watcher: Some(watcher) })
 }
 
 pub fn stop_child(running: &mut RunningChild) -> std::io::Result<()> {
-    let _ = running.child.kill();
-    running.child.wait().map(|_| ())
+    running.request_stop();
+    if let Some(handle) = running.watcher.take() {
+        let _ = handle.join();
+    }
+    Ok(())
 }
 
 pub fn another_seppia_running() -> bool {

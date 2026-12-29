@@ -37,7 +37,10 @@ pub fn default_settings() -> Settings {
         port: 8003,
         gpu_name: "auto".into(),
         total_mib: None,
-        budget_mode: "percent".into(),
+        // "auto" = engine cap of free VRAM: no self-imposed limit. A
+        // percent cap below a model's static placement makes every launch
+        // infeasible, so the shipped default must not invent one.
+        budget_mode: "auto".into(),
         budget_percent: 95,
         budget_mib: 0,
         reserve_mib: 0,
@@ -55,10 +58,17 @@ pub fn default_settings() -> Settings {
 }
 
 pub fn load_config(path: &Path) -> Settings {
-    std::fs::read_to_string(path)
+    let mut settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-        .unwrap_or_else(default_settings)
+        .unwrap_or_else(default_settings);
+    // Migrate the untouched shipped default (95% percent cap): nobody chose
+    // it, and a cap below a model's static placement makes launches fail
+    // even with a completely free GPU. Explicit other percents stay.
+    if settings.budget_mode == "percent" && settings.budget_percent == 95 && settings.budget_mib == 0 {
+        settings.budget_mode = "auto".into();
+    }
+    settings
 }
 
 pub fn save_config(path: &Path, settings: &Settings) -> std::io::Result<()> {
@@ -257,6 +267,27 @@ pub fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untouched_percent_95_cap_migrates_to_auto() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"seppia_exe":null,"host":"127.0.0.1","port":8003,"gpu_name":"auto","total_mib":null,"budget_mode":"percent","budget_percent":95,"budget_mib":0,"reserve_mib":0,"guard_free_mib":0,"kv_host_budget":"auto","moe_host_budget":"auto","profile":"auto","prefill_chunk":null,"model_roots":[],"profiles":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_config(&path).budget_mode, "auto");
+        // An explicitly chosen percent survives.
+        std::fs::write(
+            &path,
+            r#"{"seppia_exe":null,"host":"127.0.0.1","port":8003,"gpu_name":"auto","total_mib":null,"budget_mode":"percent","budget_percent":80,"budget_mib":0,"reserve_mib":0,"guard_free_mib":0,"kv_host_budget":"auto","moe_host_budget":"auto","profile":"auto","prefill_chunk":null,"model_roots":[],"profiles":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_config(&path).budget_mode, "percent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn defaults_match_plan() {

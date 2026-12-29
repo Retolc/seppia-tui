@@ -20,6 +20,7 @@ pub enum Msg {
     Plan(PlanResult),
     Health(HealthSnapshot),
     Gpu(GpuInfo),
+    ChildExit(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,6 +414,16 @@ impl App {
                     self.status = status;
                 }
                 Msg::Health(snapshot) => self.health = snapshot,
+                Msg::ChildExit(code) => {
+                    // The child died on its own: stop claiming "running".
+                    self.running = None;
+                    self.status = if code == 0 {
+                        "seppia exited".into()
+                    } else {
+                        format!("seppia exited with code {code} — see log")
+                    };
+                    self.health = HealthSnapshot::default();
+                }
                 Msg::Gpu(info) => {
                     self.gpu = Some(info);
                     self.apply_settings();
@@ -489,7 +500,7 @@ impl App {
             self.status = "already running".into();
             return;
         }
-        match spawn_serve(&self.exe, &self.form, self.supported_ref(), self.log_tx.clone()) {
+        match spawn_serve(&self.exe, &self.form, self.supported_ref(), self.log_tx.clone(), self.msg_tx.clone()) {
             Ok(running) => {
                 let pid = running.pid;
                 self.running = Some(running);
@@ -990,6 +1001,23 @@ mod tests {
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.selected, 0);
         assert_eq!(app.form.model_id, "alpha");
+    }
+
+    #[test]
+    fn child_exit_clears_running_and_reports() {
+        let mut app = test_app();
+        let (kill_tx, _rx) = channel::<()>();
+        app.running = Some(RunningChild {
+            pid: 42,
+            started: std::time::Instant::now(),
+            stop: Arc::new(AtomicBool::new(false)),
+            kill_tx,
+            watcher: None,
+        });
+        let _ = app.msg_tx.send(Msg::ChildExit(3));
+        app.drain_msgs();
+        assert!(app.running.is_none());
+        assert!(app.status.contains("exited"), "status was: {}", app.status);
     }
 
     #[test]
