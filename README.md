@@ -32,14 +32,25 @@ The app ships with **no default paths**. Point it at your own setup:
    - the `SEPPIA_EXE` environment variable
    - `seppia` / `seppia.exe` on `PATH`
 2. **Model folders** — Settings (`s` → `model-roots`, comma-separated) or
-   `model_roots` in `config.json`. When none are set, the app defaults to
-   the engine's own `models/` folder next to the resolved `seppia`
-   binary (e.g. `<seppia>/models/` when the binary is in `<seppia>/bin/`).
-   The app scans those roots (depth ≤ 4) for `*.gguf`, pairing
-   `dflash-*.gguf` drafters and `mmproj-*.gguf` vision files. Press `r`
-   to rescan after changing roots.
+   `model_roots` in `config.json`. When none are set, the app scans, in
+   order: the engine's own `models/` folder next to the resolved `seppia`
+   binary, `~/.lmstudio/models`, `~/models`, and any `~/Documents/<app>/Models`
+   folder that exists. The app scans those roots (depth ≤ 4) for `*.gguf`,
+   pairing `dflash-*.gguf` drafters and `mmproj-*.gguf` vision files. The
+   same model found in several roots (hardlinks or copies) is listed once,
+   preferring the copy with drafter/vision companions. Sharded checkpoints
+   list as one entry (first shard); the engine follows the shard chain.
+   Press `r` to rescan after changing roots.
 3. Budgets, host, and port are editable in Settings (`s`) and saved to
    `config.json` in the working directory.
+
+### KV quant formats
+
+The `kv-quant` dropdown lists exactly what the engine accepts:
+`bf16 fp8 int8 k8v4 int4 fp4 tq4 tq3 seal4 seal42 seal3 seal2`.
+`nvfp4` is **not** a KV format in the engine — it exists only for the
+vision tower (`--quant vision=...`). KV parked on NVMe (`--kv-disk auto`)
+lands in `$SEPPIA_KV_DISK_DIR` or `~/.cache/seppia/kv`.
 
 ## Keys
 
@@ -47,10 +58,12 @@ The app ships with **no default paths**. Point it at your own setup:
 |---|---|
 | `Tab` / `Shift+Tab` | next / previous pane |
 | `j` / `k` or arrows | move selection |
-| `Enter` / `Space` | edit selected field (cycle options, or type text) |
+| `Enter` / `Space` | open the option dropdown under a Configure field (↑/↓ move, Enter pick, Esc cancel), or type text for free-text fields |
 | `d` | dry-run: `seppia plan … --gpu-plan` |
 | `l` / `!` | launch immediately — **no safeguards, no dry-run gate** |
 | `q` / `Ctrl+C` | stop child cleanly, then quit |
+| `x` / `Delete` | delete selected profile (Profiles pane) |
+| `Esc` | cancel an open dropdown or text edit |
 | `s` | settings · `p` profiles · `r` rescan · `?` help |
 
 `d` is a manual dry-run only: it shows the FEASIBLE/INFEASIBLE verdict

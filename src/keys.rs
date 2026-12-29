@@ -22,7 +22,7 @@ pub fn hints_for(pane: Pane) -> &'static [(&'static str, &'static str)] {
         Pane::Configure => &[
             ("Tab", "next pane"),
             ("j/k", "move"),
-            ("Enter", "edit field"),
+            ("Enter", "options / edit"),
             ("d", "dry-run"),
             ("l", "launch"),
             ("!", "launch"),

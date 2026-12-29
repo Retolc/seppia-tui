@@ -44,11 +44,15 @@ fn render_models(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
     let mut state = ListState::default();
+    let inner = inner_rect(area);
     if !app.models.is_empty() {
         state.select(Some(app.selected));
+        // Scroll so the highlighted row stays visible (ListState is rebuilt
+        // each frame, so offset must be derived, not remembered).
+        let visible = inner.height as usize;
+        *state.offset_mut() = app.selected.saturating_sub(visible.saturating_sub(1));
     }
     frame.render_widget(pane_block("Models", app.pane == Pane::Models), area);
-    let inner = inner_rect(area);
     // Without an explicit highlight style/symbol, ListState::select is
     // invisible — the selected row looked identical to every other row.
     frame.render_stateful_widget(
@@ -77,6 +81,16 @@ fn field_lines<T: Copy>(fields: &[T], selected: usize, label: fn(T) -> &'static 
 }
 
 fn render_configure(frame: &mut Frame, area: Rect, app: &App) {
+    let inner = inner_rect(area);
+    let visible = inner.height as usize;
+    let offset_line = if app.models.is_empty() { 1 } else { 0 };
+    // Rows the open dropdown occupies (bordered list below the field line).
+    let drop_rows = app
+        .dropdown
+        .as_ref()
+        .map_or(0, |d| d.options.len().min(visible.saturating_sub(4)) + 2);
+    // Keep the selected field — and its dropdown — inside the visible pane.
+    let scroll = (app.field_index + offset_line).saturating_sub(visible.saturating_sub(1 + drop_rows));
     let mut lines = field_lines(
         configure_fields(),
         app.field_index,
@@ -95,8 +109,41 @@ fn render_configure(frame: &mut Frame, area: Rect, app: &App) {
         lines.insert(0, Line::from("(no models found — press r to rescan, check Settings roots)"));
     }
     frame.render_widget(
-        Paragraph::new(lines).block(pane_block("Configure", app.pane == Pane::Configure)),
+        Paragraph::new(lines).scroll((scroll as u16, 0)).block(pane_block("Configure", app.pane == Pane::Configure)),
         area,
+    );
+
+    // Dropdown overlay below the selected field line.
+    let Some(drop) = &app.dropdown else { return };
+    let line_y = (app.field_index + offset_line).saturating_sub(scroll);
+    let y = inner.y + u16::try_from(line_y).unwrap_or(u16::MAX);
+    let avail = area.height.saturating_sub(y - area.y);
+    let height = u16::try_from(drop.options.len().min(visible.saturating_sub(4)) + 2).unwrap_or(0).min(avail);
+    if height < 2 {
+        return;
+    }
+    let rect = Rect { x: inner.x, y, width: inner.width, height };
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().add_modifier(Modifier::BOLD))
+            .title(format!(" {} — ↑/↓ move · Enter pick · Esc cancel ", field_label(drop.field))),
+        rect,
+    );
+    let items: Vec<ListItem> = drop
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let selected = i == drop.selected;
+            ListItem::new(format!("{} {}", if selected { "▶" } else { " " }, o)).style(
+                if selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() },
+            )
+        })
+        .collect();
+    frame.render_widget(
+        List::new(items),
+        Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width.saturating_sub(2), height: rect.height.saturating_sub(2) },
     );
 }
 
@@ -115,8 +162,10 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
         },
         app,
     );
+    let visible = inner_rect(area).height as usize;
+    let scroll = app.settings_index.saturating_sub(visible.saturating_sub(1));
     frame.render_widget(
-        Paragraph::new(lines).block(pane_block("Settings", app.pane == Pane::Settings)),
+        Paragraph::new(lines).scroll((scroll as u16, 0)).block(pane_block("Settings", app.pane == Pane::Settings)),
         area,
     );
 }
@@ -131,6 +180,8 @@ fn render_profiles(frame: &mut Frame, area: Rect, app: &App) {
     let mut state = ListState::default();
     if !app.settings.profiles.is_empty() {
         state.select(Some(app.profiles_index));
+        let visible = inner_rect(area).height as usize;
+        *state.offset_mut() = app.profiles_index.saturating_sub(visible.saturating_sub(1));
     }
     frame.render_widget(pane_block("Profiles (Enter load · Space save · x/Delete delete)", app.pane == Pane::Profiles), area);
     frame.render_stateful_widget(
@@ -196,7 +247,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let text = [
         "Tab / Shift+Tab — next / previous pane",
         "j/k or arrows — move selection",
-        "Enter / Space — edit selected field (cycle options, or type text)",
+        "Enter / Space — open option dropdown, or type text",
         "d — dry-run: seppia plan --gpu-plan",
         "l / ! — launch immediately (no safeguards)",
         "s — settings   p — profiles   r — rescan   ? — help",

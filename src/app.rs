@@ -183,6 +183,46 @@ pub struct EditState {
     pub buffer: String,
 }
 
+/// KV quant formats accepted by `seppia serve --quant kv=...` (authoritative
+/// list from the engine's `--help-all`). `nvfp4` is vision-tower-only in the
+/// engine; it is deliberately absent here.
+pub const KV_QUANTS: &[&str] = &[
+    "bf16", "fp8", "int8", "k8v4", "int4", "fp4", "tq4", "tq3", "seal4", "seal42", "seal3", "seal2",
+];
+
+/// Option values for a field that has a fixed choice set (dropdown fields).
+/// `None` means free-text (opened as an inline edit instead).
+pub fn field_options(field: Field) -> Option<Vec<String>> {
+    let opts: &[&str] = match field {
+        Field::Ctx => &["auto", "4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288", "1048576"],
+        Field::Drafter => &["auto", "none", "dspark", "dflash2", "mtp", "suffix", "hybrid"],
+        Field::KvQuant => KV_QUANTS,
+        Field::Vision => &["auto", "on", "off", "resident", "dynamic"],
+        Field::EmbedHost => &["auto", "on", "off"],
+        Field::KvResident => &["auto", "off", "4096", "16384", "65536"],
+        Field::KvDisk => &["off", "auto"],
+        Field::KvHostBudget => &["auto", "off", "4G", "8G", "16G"],
+        Field::MoeHostBudget => &["auto", "off", "4G", "8G", "16G"],
+        Field::Profile => &["auto", "3090", "4090", "5090", "none"],
+        Field::MaxBatch => &["auto", "1", "2", "4", "8"],
+        Field::CheckpointSlots => &["auto", "0", "1", "2", "4"],
+        Field::DraftTokens => &["(none)", "1", "2", "3", "4", "6", "8"],
+        // VramBudget is auto<->computed-budget; built at open time.
+        Field::VramBudget => return None,
+        Field::KvGrow | Field::ModelId | Field::DrafterPath | Field::VisionPath | Field::PrefillChunk
+        | Field::MinConfidence | Field::Host | Field::Port | Field::ExtraArgs => return None,
+    };
+    Some(opts.iter().map(|s| s.to_string()).collect())
+}
+
+/// Dropdown shown under a Configure field when Enter is pressed.
+#[derive(Clone, Debug)]
+pub struct Dropdown {
+    pub field: Field,
+    pub options: Vec<String>,
+    pub selected: usize,
+}
+
 pub struct SettingsEdit {
     pub field: SettingsField,
     pub buffer: String,
@@ -206,6 +246,7 @@ pub struct App {
     pub status: String,
     pub help: bool,
     pub editing: Option<EditState>,
+    pub dropdown: Option<Dropdown>,
     pub settings_index: usize,
     pub settings_editing: Option<SettingsEdit>,
     pub profiles_index: usize,
@@ -245,6 +286,7 @@ impl App {
             status: "idle".into(),
             help: false,
             editing: None,
+            dropdown: None,
             settings_index: 0,
             settings_editing: None,
             profiles_index: 0,
@@ -383,10 +425,12 @@ impl App {
         self.monitor_handle = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 let mut snap = HealthSnapshot::default();
-                if let Some(v) = get_json(&host, port, "/health", Duration::from_secs(2)) {
+                // Short timeouts keep `q`/Ctrl+C responsive: the join waits
+                // for at most one in-flight probe.
+                if let Some(v) = get_json(&host, port, "/health", Duration::from_millis(800)) {
                     snap = snapshot_from_json(&v);
                 }
-                if let Some(v) = get_json(&host, port, "/v1/stats", Duration::from_secs(2)) {
+                if let Some(v) = get_json(&host, port, "/v1/stats", Duration::from_millis(800)) {
                     let stats = snapshot_from_json(&v);
                     if stats.model_id.is_some() {
                         snap.model_id = stats.model_id;
@@ -444,6 +488,9 @@ impl App {
             let _ = stop_child(&mut running);
             self.status = "stopped".into();
         }
+        // The monitor only emits non-default snapshots, so clear the pane
+        // here instead of leaving a stale "running" health line behind.
+        self.health = HealthSnapshot::default();
     }
 
     pub fn save_settings(&mut self) {
@@ -485,57 +532,67 @@ impl App {
         self.status = format!("deleted profile {name}");
     }
 
-    fn cycle_field(&mut self) {
-        let field = configure_fields()[self.field_index % configure_fields().len()];
-        let current = field_value(&self.form, field);
-        let changed = match field {
-            Field::ModelId | Field::DrafterPath | Field::VisionPath | Field::PrefillChunk
-            | Field::MinConfidence | Field::Host | Field::Port | Field::ExtraArgs => {
-                self.editing = Some(EditState { field, buffer: current });
-                return;
+    /// Options for a dropdown, with the auto<->budget pair built live for
+    /// VramBudget (it depends on settings + detected GPU).
+    fn dropdown_options(&self, field: Field) -> Option<Vec<String>> {
+        if field == Field::VramBudget {
+            let budget = budget_arg(
+                &self.settings.budget_mode,
+                self.settings.budget_percent,
+                self.settings.budget_mib,
+                self.gpu.as_ref().map(|g| g.total_mib),
+            );
+            // Without a detected GPU the budget collapses to "auto"; don't
+            // show it twice.
+            let mut opts = vec!["auto".to_string()];
+            if budget != "auto" {
+                opts.push(budget);
             }
-            Field::Ctx => Some(cycle_in(&["auto", "4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288", "1048576"], &current)),
-            // Draft-token count (e.g. MTP/drafter depth): cycle, don't type.
-            // "" = unset (flag omitted), then 1, 2, 3, 4, 6, 8.
-            Field::DraftTokens => Some(cycle_in(&["", "1", "2", "3", "4", "6", "8"], &current)),
-            Field::Drafter => Some(cycle_in(&["auto", "none", "dspark", "dflash2", "mtp", "suffix", "hybrid"], &current)),
-            Field::KvQuant => Some(cycle_in(&["seal2", "seal3", "seal42", "seal4", "int8", "fp8", "bf16", "k8v4", "int4", "fp4"], &current)),
-            Field::Vision => Some(cycle_in(&["auto", "on", "off", "resident", "dynamic"], &current)),
-            Field::EmbedHost => Some(cycle_in(&["auto", "on", "off"], &current)),
-            Field::KvGrow => None,
-            Field::KvResident => Some(cycle_in(&["auto", "off", "4096", "16384", "65536"], &current)),
-            Field::KvDisk => Some(cycle_in(&["off", "auto"], &current)),
-            Field::KvHostBudget => Some(cycle_in(&["auto", "off", "4G", "8G", "16G"], &current)),
-            Field::MoeHostBudget => Some(cycle_in(&["auto", "off", "4G", "8G", "16G"], &current)),
-            Field::VramBudget => Some(if current == "auto" {
-                budget_arg(&self.settings.budget_mode, self.settings.budget_percent, self.settings.budget_mib, self.gpu.as_ref().map(|g| g.total_mib))
-            } else {
-                "auto".into()
-            }),
-            Field::Profile => Some(cycle_in(&["auto", "3090", "4090", "5090", "none"], &current)),
-            Field::MaxBatch => Some(cycle_in(&["auto", "1", "2", "4", "8"], &current)),
-            Field::CheckpointSlots => Some(cycle_in(&["auto", "0", "1", "2", "4"], &current)),
-        };
+            return Some(opts);
+        }
+        field_options(field)
+    }
+
+    /// Enter/Space on a Configure field: toggle bools, open the dropdown for
+    /// choice fields, or start an inline text edit for free-text fields.
+    fn activate_field(&mut self) {
+        let field = configure_fields()[self.field_index % configure_fields().len()];
         if field == Field::KvGrow {
             self.form.kv_grow = !self.form.kv_grow;
-        } else if let Some(value) = changed {
-            match field {
-                Field::Ctx => self.form.ctx = value,
-                Field::Drafter => self.form.drafter = value,
-                Field::KvQuant => self.form.kv_quant = value,
-                Field::Vision => self.form.vision = value,
-                Field::EmbedHost => self.form.embed_host = value,
-                Field::KvResident => self.form.kv_resident = value,
-                Field::KvDisk => self.form.kv_disk = value,
-                Field::KvHostBudget => self.form.kv_host_budget = value,
-                Field::MoeHostBudget => self.form.moe_host_budget = value,
-                Field::VramBudget => self.form.vram_budget = value,
-                Field::Profile => self.form.profile = value,
-                Field::MaxBatch => self.form.max_batch = value,
-                Field::CheckpointSlots => self.form.checkpoint_slots = value,
-                Field::DraftTokens => self.form.draft_tokens = if value.is_empty() { None } else { Some(value) },
-                _ => {}
-            }
+            self.dirty = true;
+            self.plan = None;
+            return;
+        }
+        if let Some(options) = self.dropdown_options(field) {
+            let current = field_value(&self.form, field);
+            let shown = if field == Field::DraftTokens && current.is_empty() { "(none)".to_string() } else { current };
+            let selected = options.iter().position(|o| *o == shown).unwrap_or(0);
+            self.dropdown = Some(Dropdown { field, options, selected });
+            return;
+        }
+        self.editing = Some(EditState { field, buffer: field_value(&self.form, field) });
+    }
+
+    fn commit_dropdown(&mut self) {
+        let Some(drop) = self.dropdown.take() else { return };
+        let Some(option) = drop.options.get(drop.selected) else { return };
+        let value = if option == "(none)" { String::new() } else { option.clone() };
+        match drop.field {
+            Field::Ctx => self.form.ctx = value,
+            Field::Drafter => self.form.drafter = value,
+            Field::KvQuant => self.form.kv_quant = value,
+            Field::Vision => self.form.vision = value,
+            Field::EmbedHost => self.form.embed_host = value,
+            Field::KvResident => self.form.kv_resident = value,
+            Field::KvDisk => self.form.kv_disk = value,
+            Field::KvHostBudget => self.form.kv_host_budget = value,
+            Field::MoeHostBudget => self.form.moe_host_budget = value,
+            Field::VramBudget => self.form.vram_budget = value,
+            Field::Profile => self.form.profile = value,
+            Field::MaxBatch => self.form.max_batch = value,
+            Field::CheckpointSlots => self.form.checkpoint_slots = value,
+            Field::DraftTokens => self.form.draft_tokens = if value.is_empty() { None } else { Some(value) },
+            _ => {}
         }
         self.dirty = true;
         self.plan = None;
@@ -555,6 +612,8 @@ impl App {
             Field::Port => {
                 if let Ok(p) = value.parse::<u16>() {
                     self.form.port = p;
+                } else {
+                    self.status = format!("invalid port: {value}");
                 }
             }
             Field::ExtraArgs => self.form.extra_args = value,
@@ -594,6 +653,8 @@ impl App {
             SettingsField::Port => {
                 if let Ok(p) = value.parse::<u16>() {
                     self.settings.port = p;
+                } else {
+                    self.status = format!("invalid port: {value}");
                 }
             }
             SettingsField::SeppiaExe => self.settings.seppia_exe = if value.is_empty() { None } else { Some(value) },
@@ -638,6 +699,25 @@ impl App {
             self.do_stop();
             self.quit = true;
             return true;
+        }
+        // Dropdown takes over next: navigate, confirm, or cancel.
+        if self.dropdown.is_some() {
+            match key.code {
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if let Some(d) = &mut self.dropdown {
+                        d.selected = d.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if let Some(d) = &mut self.dropdown {
+                        d.selected = (d.selected + 1).min(d.options.len().saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter => self.commit_dropdown(),
+                KeyCode::Esc => self.dropdown = None,
+                _ => {}
+            }
+            return false;
         }
         // Text editing takes over first.
         if self.editing.is_some() {
@@ -760,7 +840,7 @@ impl App {
             KeyCode::Enter => {
                 match self.pane {
                     Pane::Models => self.select_model(self.selected),
-                    Pane::Configure => self.cycle_field(),
+                    Pane::Configure => self.activate_field(),
                     Pane::Settings => self.settings_cycle(),
                     Pane::Profiles => self.load_profile(self.profiles_index),
                     Pane::Preview => self.do_dry_run(),
@@ -769,7 +849,7 @@ impl App {
             }
             KeyCode::Char(' ') => {
                 match self.pane {
-                    Pane::Configure => self.cycle_field(),
+                    Pane::Configure => self.activate_field(),
                     Pane::Profiles => self.save_profile(),
                     _ => {}
                 }
@@ -839,6 +919,7 @@ mod tests {
             status: "idle".into(),
             help: false,
             editing: None,
+            dropdown: None,
             settings_index: 0,
             settings_editing: None,
             profiles_index: 0,
@@ -879,6 +960,60 @@ mod tests {
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.selected, 0);
         assert_eq!(app.form.model_id, "alpha");
+    }
+
+    #[test]
+    fn kv_quant_options_match_engine_list() {
+        let opts = field_options(Field::KvQuant).unwrap();
+        assert_eq!(opts.len(), KV_QUANTS.len());
+        for want in ["k8v4", "tq3", "tq4", "seal42", "fp4", "int8"] {
+            assert!(opts.iter().any(|o| o == want), "missing {want}");
+        }
+        // nvfp4 is vision-tower-only in the engine; not a KV format.
+        assert!(!opts.iter().any(|o| o == "nvfp4"));
+    }
+
+    #[test]
+    fn enter_opens_dropdown_and_selecting_commits() {
+        let mut app = test_app();
+        app.pane = Pane::Configure;
+        app.field_index = 1; // Ctx
+        app.handle_key(key(KeyCode::Enter));
+        let drop = app.dropdown.as_ref().expect("dropdown open");
+        assert_eq!(drop.field, Field::Ctx);
+        assert_eq!(drop.options.len(), 10);
+        // Current ctx 262144 sits at index 7; move down and commit.
+        assert_eq!(drop.selected, 7);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.dropdown.is_none());
+        assert_eq!(app.form.ctx, "524288");
+    }
+
+    #[test]
+    fn dropdown_esc_cancels_without_change() {
+        let mut app = test_app();
+        app.pane = Pane::Configure;
+        app.field_index = 4; // KvQuant
+        let before = app.form.kv_quant.clone();
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.dropdown.is_none());
+        assert_eq!(app.form.kv_quant, before);
+    }
+
+    #[test]
+    fn draft_tokens_none_option_stores_unset() {
+        let mut app = test_app();
+        app.pane = Pane::Configure;
+        app.field_index = configure_fields().iter().position(|f| *f == Field::DraftTokens).unwrap();
+        app.handle_key(key(KeyCode::Enter));
+        let drop = app.dropdown.as_ref().expect("open");
+        assert_eq!(drop.selected, 0); // "(none)" for empty current
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.form.draft_tokens, None);
     }
 
     #[test]
