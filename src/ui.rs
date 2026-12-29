@@ -228,7 +228,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(format!("seppia serve {}", preview_command(&app.form, app.supported_ref()).strip_prefix("seppia serve ").unwrap_or("").to_string())),
         Line::from(plan_line),
     ];
-    lines.extend(plan_detail);
+    lines.extend(plan_detail.clone());
     lines.push(Line::from(health_line));
     lines.push(Line::from("— log —"));
     // Keep only the last lines that fit below the header + plan detail.
