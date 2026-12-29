@@ -119,6 +119,11 @@ pub fn sanitize_form(form: &Form) -> Form {
     if f.drafter == "none" {
         f.drafter_path = None;
     }
+    // The engine rejects --kv-resident with sealed KV formats ("cannot be
+    // combined with sealed KV format"): keep the two compatible.
+    if f.kv_quant.starts_with("seal") {
+        f.kv_resident = "off".into();
+    }
     f
 }
 
@@ -471,6 +476,19 @@ mod tests {
         let argv = engine_argv(&g, None);
         let pos = argv.iter().position(|a| a == "--vision-path").unwrap();
         assert_eq!(argv[pos + 1], "/m/mmproj.gguf");
+    }
+
+    #[test]
+    fn kv_resident_is_dropped_with_sealed_kv() {
+        let f = Form { kv_quant: "seal4".into(), kv_resident: "auto".into(), ..form() };
+        let argv = engine_argv(&f, None);
+        let pos = argv.iter().position(|a| a == "--kv-resident").unwrap();
+        assert_eq!(argv[pos + 1], "off");
+        // Unsealed KV keeps the user's resident choice.
+        let g = Form { kv_quant: "int8".into(), kv_resident: "auto".into(), ..form() };
+        let argv = engine_argv(&g, None);
+        let pos = argv.iter().position(|a| a == "--kv-resident").unwrap();
+        assert_eq!(argv[pos + 1], "auto");
     }
 
     #[test]

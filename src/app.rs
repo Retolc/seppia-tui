@@ -223,6 +223,7 @@ pub fn field_disabled(form: &Form, field: Field) -> bool {
     match field {
         Field::VisionPath => form.vision == "off",
         Field::DrafterPath => form.drafter == "none",
+        Field::KvResident => form.kv_quant.starts_with("seal"),
         _ => false,
     }
 }
@@ -651,6 +652,7 @@ impl App {
             self.status = match field {
                 Field::VisionPath => "vision-path is n/a while vision=off — set vision first".to_string(),
                 Field::DrafterPath => "drafter-path is n/a while drafter=none — set drafter first".to_string(),
+                Field::KvResident => "kv-resident is n/a with sealed KV — switch kv-quant off seal*".to_string(),
                 _ => String::new(),
             };
             return;
