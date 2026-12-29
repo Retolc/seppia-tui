@@ -1,6 +1,6 @@
 //! Rendering: header, three panes (stacked when narrow), footer, help overlay.
 
-use crate::app::{configure_fields, field_label, field_value, settings_fields, settings_label, settings_value, App};
+use crate::app::{configure_fields, field_disabled, field_label, field_value, settings_fields, settings_label, settings_value, App};
 use crate::keys::{hints_for, Pane};
 use crate::launch::preview_command;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -100,6 +100,9 @@ fn render_configure(frame: &mut Frame, area: Rect, app: &App) {
                 if edit.field == f {
                     return format!("{} (editing)", edit.buffer);
                 }
+            }
+            if field_disabled(&app.form, f) {
+                return "(n/a)".to_string();
             }
             field_value(&app.form, f)
         },

@@ -215,6 +215,17 @@ pub fn field_options(field: Field) -> Option<Vec<String>> {
     Some(opts.iter().map(|s| s.to_string()).collect())
 }
 
+/// Fields that are meaningless in the current form state: the engine rejects
+/// them combined with their master flag, so the pane shows `(n/a)` and Enter
+/// refuses to edit them until the master flag changes.
+pub fn field_disabled(form: &Form, field: Field) -> bool {
+    match field {
+        Field::VisionPath => form.vision == "off",
+        Field::DrafterPath => form.drafter == "none",
+        _ => false,
+    }
+}
+
 /// Dropdown shown under a Configure field when Enter is pressed.
 #[derive(Clone, Debug)]
 pub struct Dropdown {
@@ -563,6 +574,14 @@ impl App {
     /// choice fields, or start an inline text edit for free-text fields.
     fn activate_field(&mut self) {
         let field = configure_fields()[self.field_index % configure_fields().len()];
+        if field_disabled(&self.form, field) {
+            self.status = match field {
+                Field::VisionPath => "vision-path is n/a while vision=off — set vision first".to_string(),
+                Field::DrafterPath => "drafter-path is n/a while drafter=none — set drafter first".to_string(),
+                _ => String::new(),
+            };
+            return;
+        }
         if field == Field::KvGrow {
             self.form.kv_grow = !self.form.kv_grow;
             self.dirty = true;
@@ -966,6 +985,22 @@ mod tests {
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.selected, 0);
         assert_eq!(app.form.model_id, "alpha");
+    }
+
+    #[test]
+    fn disabled_path_field_refuses_edit_and_says_why() {
+        let mut app = test_app();
+        app.pane = Pane::Configure;
+        app.form.vision = "off".into();
+        app.form.vision_path = Some("/m/mmproj.gguf".into());
+        app.field_index = configure_fields().iter().position(|f| *f == Field::VisionPath).unwrap();
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.editing.is_none());
+        assert!(app.status.contains("vision"), "status was: {}", app.status);
+        // Same field becomes editable once vision is on again.
+        app.form.vision = "dynamic".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.editing.is_some());
     }
 
     #[test]

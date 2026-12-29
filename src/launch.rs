@@ -103,7 +103,24 @@ pub fn parse_supported_flags(help_text: &str) -> Vec<String> {
     out
 }
 
+/// Drop flag combinations the engine rejects at argv time — e.g.
+/// `--vision-path` cannot be combined with `--vision off`, and a drafter
+/// path is meaningless with `--drafter none`. Sanitizing here (not at commit
+/// time) keeps the stored form intact: flip vision back on and the path
+/// returns, but a launch can never die on an argument conflict.
+pub fn sanitize_form(form: &Form) -> Form {
+    let mut f = form.clone();
+    if f.vision == "off" {
+        f.vision_path = None;
+    }
+    if f.drafter == "none" {
+        f.drafter_path = None;
+    }
+    f
+}
+
 pub fn engine_argv(form: &Form, supported: Option<&[String]>) -> Vec<String> {
+    let form = sanitize_form(form);
     let mut argv = Vec::new();
     if !form.model_path.is_empty() {
         argv.push(form.model_path.clone());
@@ -370,6 +387,42 @@ mod tests {
         let argv = engine_argv(&form(), Some(&supported));
         assert!(argv.contains(&"--ctx".to_string()));
         assert!(!argv.contains(&"--drafter".to_string()));
+    }
+
+    #[test]
+    fn sanitize_drops_paths_conflicting_with_master_flags() {
+        let f = Form {
+            vision: "off".into(),
+            vision_path: Some("/m/mmproj.gguf".into()),
+            drafter: "none".into(),
+            drafter_path: Some("/m/dflash.gguf".into()),
+            ..form()
+        };
+        let s = sanitize_form(&f);
+        assert_eq!(s.vision_path, None);
+        assert_eq!(s.drafter_path, None);
+        // The stored form is untouched by sanitizing.
+        assert_eq!(f.vision_path.as_deref(), Some("/m/mmproj.gguf"));
+    }
+
+    #[test]
+    fn engine_argv_never_emits_vision_path_with_vision_off() {
+        let f = Form { vision: "off".into(), vision_path: Some("/m/mmproj.gguf".into()), ..form() };
+        let argv = engine_argv(&f, None);
+        assert!(argv.contains(&"--no-vision".to_string()));
+        assert!(!argv.contains(&"--vision-path".to_string()));
+        // With vision on, the path is emitted again.
+        let g = Form { vision: "dynamic".into(), vision_path: Some("/m/mmproj.gguf".into()), ..form() };
+        let argv = engine_argv(&g, None);
+        let pos = argv.iter().position(|a| a == "--vision-path").unwrap();
+        assert_eq!(argv[pos + 1], "/m/mmproj.gguf");
+    }
+
+    #[test]
+    fn engine_argv_drops_drafter_path_when_drafter_none() {
+        let f = Form { drafter: "none".into(), drafter_path: Some("/m/dflash.gguf".into()), ..form() };
+        let argv = engine_argv(&f, None);
+        assert!(!argv.contains(&"--drafter-path".to_string()));
     }
 
     #[test]
