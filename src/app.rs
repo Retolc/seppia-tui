@@ -427,6 +427,11 @@ impl App {
         let supported = self.supported.clone();
         let tx = self.msg_tx.clone();
         std::thread::spawn(move || {
+            // Refresh GPU facts first: free VRAM changes behind our back when
+            // other apps load models, and the plan verdict depends on it.
+            if let Some(gpu) = probe_nvidia_smi() {
+                let _ = tx.send(Msg::Gpu(gpu));
+            }
             let result = run_plan(&exe, &form, supported.as_deref());
             let _ = tx.send(Msg::Plan(result));
         });
