@@ -423,6 +423,16 @@ impl App {
                         format!("seppia exited with code {code} — see log")
                     };
                     self.health = HealthSnapshot::default();
+                    // Name the facts behind a VRAM death: what is free now,
+                    // and which process is holding the rest.
+                    let free = probe_nvidia_smi().map_or_else(|| "unknown".to_string(), |g| format!("{} MiB", g.free_mib));
+                    let mut diag = format!("gpu free now: {free}");
+                    let holders = crate::gpu::gpu_holders();
+                    if !holders.is_empty() {
+                        let named: Vec<String> = holders.iter().map(|(p, n)| format!("{n} (pid {p})")).collect();
+                        diag.push_str(&format!("; vram held by: {}", named.join(", ")));
+                    }
+                    self.push_log(diag);
                 }
                 Msg::Gpu(info) => {
                     self.gpu = Some(info);
@@ -499,6 +509,12 @@ impl App {
         if self.running.is_some() {
             self.status = "already running".into();
             return;
+        }
+        // Refresh GPU facts before spawning (not a gate, just truth): the
+        // startup probe goes stale the moment another app loads a model.
+        if let Some(gpu) = probe_nvidia_smi() {
+            self.gpu = Some(gpu);
+            self.apply_settings();
         }
         match spawn_serve(&self.exe, &self.form, self.supported_ref(), self.log_tx.clone(), self.msg_tx.clone()) {
             Ok(running) => {

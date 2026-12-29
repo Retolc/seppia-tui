@@ -48,6 +48,32 @@ pub fn guard_ok(free_mib: u64, guard_free_mib: u64) -> bool {
     free_mib >= guard_free_mib
 }
 
+/// Parse `nvidia-smi --query-compute-apps=pid,process_name,used_memory`
+/// into (pid, process name) pairs — who is holding GPU memory right now.
+pub fn parse_holders(text: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() >= 2 {
+            if let Ok(pid) = parts[0].trim().parse() {
+                out.push((pid, parts[1].trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn gpu_holders() -> Vec<(u32, String)> {
+    let out = match Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    parse_holders(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub fn probe_nvidia_smi() -> Option<GpuInfo> {
     let out = Command::new("nvidia-smi")
         .args(["--query-gpu=name,memory.total,memory.used,memory.free", "--format=csv,noheader"])
@@ -93,6 +119,16 @@ mod tests {
         assert_eq!(budget_arg("absolute", 95, 12000, Some(16384)), "12000MiB");
         assert_eq!(budget_arg("auto", 95, 15565, Some(16384)), "auto");
         assert_eq!(budget_arg("percent", 95, 15565, None), "auto");
+    }
+
+    #[test]
+    fn parses_compute_app_rows() {
+        let h = parse_holders("7140, C:\\path\\strata.exe, [N/A]\n12, other.exe, 100 MiB\n");
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].0, 7140);
+        assert!(h[0].1.ends_with("strata.exe"));
+        assert!(parse_holders("").is_empty());
+        assert!(parse_holders("garbage line").is_empty());
     }
 
     #[test]
