@@ -180,34 +180,74 @@ pub fn exe_file_path(exe: &str) -> Option<PathBuf> {
     std::env::current_dir().ok().and_then(|cwd| find_exe_near(&cwd))
 }
 
+pub fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Default roots to scan for `*.gguf` (only existing dirs are included):
+/// 1. the engine's own `models/` (`<seppia>/bin/` → `<seppia>/models/`),
+/// 2. `~/.lmstudio/models` (LM Studio's standard location),
+/// 3. `~/models`,
+/// 4. any `~/Documents/<app>/Models` folder — app-agnostic, so a
+///    downloaded-models folder under Documents is found without naming it.
+/// No username or absolute path is baked in: everything is home- or
+/// engine-relative and filtered by `is_dir()`.
+pub fn candidate_roots(home: &Path, exe_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let push = |p: PathBuf, roots: &mut Vec<PathBuf>| {
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Some(exe_path) = exe_path {
+        if let Some(dir) = exe_path.parent() {
+            let root = if dir.file_name().map_or(false, |n| n == "bin") {
+                dir.parent().unwrap_or(dir)
+            } else {
+                dir
+            };
+            let models = root.join("models");
+            if models.is_dir() {
+                push(models, &mut roots);
+            } else {
+                push(root.to_path_buf(), &mut roots);
+            }
+        }
+    }
+    push(home.join(".lmstudio").join("models"), &mut roots);
+    push(home.join("models"), &mut roots);
+    let docs = home.join("Documents");
+    if let Ok(entries) = std::fs::read_dir(&docs) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            for child in std::fs::read_dir(&sub).ok().into_iter().flatten().filter_map(|e| e.ok()) {
+                let p = child.path();
+                if p.is_dir() && child.file_name().to_string_lossy().eq_ignore_ascii_case("models") {
+                    push(p, &mut roots);
+                }
+            }
+        }
+    }
+    roots
+}
+
 /// Roots to scan for `*.gguf`.
 ///
 /// Explicit user roots (Settings `model-roots` / `config.json`) always win.
-/// Otherwise default to the engine's own `models/` folder: if the engine
-/// lives in `<seppia>/bin/`, scan `<seppia>/models/`; if it lives directly
-/// in `<seppia>/`, scan `<seppia>/models/`. This is derived from the user's
-/// own engine location — never a hardcoded path.
+/// Otherwise the home/engine-relative candidates above.
 pub fn effective_model_roots(settings: &Settings, exe: &str) -> Vec<PathBuf> {
     if !settings.model_roots.is_empty() {
         return settings.model_roots.iter().map(PathBuf::from).collect();
     }
-    let Some(exe_path) = exe_file_path(exe) else {
-        return Vec::new();
-    };
-    let Some(dir) = exe_path.parent() else {
-        return Vec::new();
-    };
-    let root = if dir.file_name().map_or(false, |n| n == "bin") {
-        dir.parent().unwrap_or(dir)
-    } else {
-        dir
-    };
-    let models = root.join("models");
-    if models.is_dir() {
-        vec![models]
-    } else {
-        vec![root.to_path_buf()]
-    }
+    candidate_roots(&home_dir(), exe_file_path(exe).as_deref())
 }
 
 pub fn config_path() -> PathBuf {
@@ -267,7 +307,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("seppia").join("models")).unwrap();
         let exe = dir.join("seppia").join("bin").join("seppia.exe");
         let roots = effective_model_roots(&default_settings(), &exe.to_string_lossy());
-        assert_eq!(roots, vec![dir.join("seppia").join("models")]);
+        // Engine models/ is first; home candidates may follow (real home).
+        assert_eq!(roots.first(), Some(&dir.join("seppia").join("models")));
+        assert!(roots.contains(&dir.join("seppia").join("models")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -299,6 +341,38 @@ mod tests {
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "").unwrap();
         assert_eq!(find_exe_near(&dir), Some(exe));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_roots_finds_home_and_documents_models() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-cand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".lmstudio").join("models")).unwrap();
+        std::fs::create_dir_all(home.join("Documents").join("SomeApp").join("Models")).unwrap();
+        std::fs::create_dir_all(home.join("Documents").join("OtherApp")).unwrap(); // no Models child
+        let exe = dir.join("seppia").join("bin").join("seppia.exe");
+        std::fs::create_dir_all(dir.join("seppia").join("models")).unwrap();
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let roots = candidate_roots(&home, Some(&exe));
+        assert_eq!(
+            roots,
+            vec![
+                dir.join("seppia").join("models"),
+                home.join(".lmstudio").join("models"),
+                home.join("Documents").join("SomeApp").join("Models"),
+            ]
+        );
+        // Home candidates appear even when the engine is unresolved.
+        assert_eq!(
+            candidate_roots(&home, None),
+            vec![
+                home.join(".lmstudio").join("models"),
+                home.join("Documents").join("SomeApp").join("Models"),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
