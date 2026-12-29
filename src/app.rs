@@ -1092,6 +1092,7 @@ mod tests {
     fn builtin_profile_resolves_model_path_from_discovery() {
         let mut app = test_app();
         app.settings.profiles = crate::config::builtin_profiles();
+        let idx = app.settings.profiles.iter().position(|p| p.name == "Glimmer-128K-dflash").unwrap();
         app.models = vec![ModelEntry {
             path: PathBuf::from("/m/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"),
             display_name: "Muse-Glimmer-1.5-30B".into(),
@@ -1100,7 +1101,7 @@ mod tests {
             vision_path: None,
             is_sharded: false,
         }];
-        app.load_profile(0);
+        app.load_profile(idx);
         assert_eq!(app.form.model_path, "/m/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf");
         assert_eq!(app.form.drafter_path.as_deref(), Some("/m/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"));
         assert_eq!(app.form.ctx, "131072");
