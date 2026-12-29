@@ -203,6 +203,18 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
         Some(p) => format!("plan: INFEASIBLE{}", p.shortfall_mib.map_or(String::new(), |s| format!(" (shortfall {s} MiB)"))),
         None => "plan: not run yet (d = dry-run)".to_string(),
     };
+    // Show the engine's own placement breakdown (static/est_free/floor/...)
+    // so a VRAM refusal names its numbers instead of leaving us guessing.
+    let plan_detail: Vec<Line> = app.plan.as_ref().map_or(Vec::new(), |p| {
+        p.raw
+            .lines()
+            .filter(|l| {
+                l.contains("static=") || l.contains("est_free=") || l.contains("shortfall=") || l.contains("GPU Memory Plan")
+            })
+            .take(6)
+            .map(|l| Line::from(l.trim().to_string()))
+            .collect()
+    });
     let health_line = format!(
         "ready={} model={} kv={} drafter={} waiting={:?} running={:?}",
         app.health.ready,
@@ -215,11 +227,12 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = vec![
         Line::from(format!("seppia serve {}", preview_command(&app.form, app.supported_ref()).strip_prefix("seppia serve ").unwrap_or("").to_string())),
         Line::from(plan_line),
-        Line::from(health_line),
-        Line::from("— log —"),
     ];
-    // Keep only the last lines that fit below the 4 header lines.
-    let keep = area.height.saturating_sub(4).max(0) as usize;
+    lines.extend(plan_detail);
+    lines.push(Line::from(health_line));
+    lines.push(Line::from("— log —"));
+    // Keep only the last lines that fit below the header + plan detail.
+    let keep = area.height.saturating_sub(4 + plan_detail.len() as u16).max(0) as usize;
     let start = app.log.len().saturating_sub(keep);
     lines.extend(app.log[start..].iter().map(|l| Line::from(l.clone())));
     frame.render_widget(
