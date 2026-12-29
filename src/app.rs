@@ -526,6 +526,13 @@ impl App {
             self.gpu = Some(gpu);
             self.apply_settings();
         }
+        // Log the exact argv that is about to run, so any future failure
+        // report contains the truth about what was executed.
+        self.push_log(format!(
+            "launch argv: {} {}",
+            self.exe,
+            crate::launch::serve_argv(&self.form, self.supported_ref()).join(" ")
+        ));
         match spawn_serve(&self.exe, &self.form, self.supported_ref(), self.log_tx.clone(), self.msg_tx.clone()) {
             Ok(running) => {
                 let pid = running.pid;
