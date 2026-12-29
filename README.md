@@ -56,6 +56,17 @@ seal3 seal2` only. When a dry-run rejects your choice, the status line shows
 KV parked on NVMe (`--kv-disk auto`) lands in `$SEPPIA_KV_DISK_DIR` or
 `~/.cache/seppia/kv`.
 
+### VRAM math and other GPU apps
+
+Dense weights must reside in VRAM in this engine build — no flag or env var
+streams them to host RAM (only MoE experts, KV, and the embedding table can
+leave VRAM). So the VRAM requirement is the model's *static* placement, and
+`--kv-disk auto` keeps the KV pool off VRAM entirely, which lets context grow
+without growing VRAM. Running next to another app that holds the card (e.g.
+Strata with a model loaded) leaves too little free for static weights; unload
+it first. A spill-heavy combo that fits a free 16 GB card at any context:
+`embed-host on`, `kv-disk auto`, `kv-resident off`, drafter on, vision off.
+
 ## Keys
 
 | Key | Action |
