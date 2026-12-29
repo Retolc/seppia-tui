@@ -81,6 +81,11 @@ pub fn builtin_profiles() -> Vec<SavedProfile> {
             kv_host_budget: "auto".into(),
             moe_host_budget: "off".into(),
             vram_budget: "auto".into(),
+            // Reclaim lever measured against this engine: drop the 1,280 MiB
+            // safety floor. Combined with moe-host-budget off (a dense model
+            // gains nothing from a host pin budget), the required placement
+            // is 13,140 MiB — fits a free 16 GB card with ~2.8 GiB spare.
+            extra_args: "--vram-reserve off".into(),
             ..Default::default()
         },
     }]
@@ -97,11 +102,14 @@ pub fn load_config(path: &Path) -> Settings {
     if settings.budget_mode == "percent" && settings.budget_percent == 95 && settings.budget_mib == 0 {
         settings.budget_mode = "auto".into();
     }
-    // Seed built-in profiles once; user edits/deletions of their own copies
-    // persist in config.json, but a missing built-in comes back.
+    // Built-ins are system presets: a missing one is seeded, and a stale
+    // saved copy of one is replaced by the current definition (so a profile
+    // fix ships to machines that already saved the old copy). User-created
+    // profiles are never touched.
     for bp in builtin_profiles() {
-        if !settings.profiles.iter().any(|p| p.name == bp.name) {
-            settings.profiles.push(bp);
+        match settings.profiles.iter_mut().find(|p| p.name == bp.name) {
+            Some(existing) => *existing = bp,
+            None => settings.profiles.push(bp),
         }
     }
     settings
@@ -313,6 +321,24 @@ mod tests {
         assert_eq!(p.form.vision, "off");
         assert_eq!(p.form.embed_host, "on");
         assert_eq!(p.form.kv_disk, "auto");
+    }
+
+    #[test]
+    fn stale_saved_builtin_is_replaced_by_current() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // Old saved copy of the built-in without the reclaim lever.
+        let stale = SavedProfile { name: "Glimmer-128K-dflash".into(), form: Form::default() };
+        let mut s = default_settings();
+        s.profiles.push(stale);
+        s.profiles.push(SavedProfile { name: "mine".into(), form: Form::default() });
+        save_config(&path, &s).unwrap();
+        let loaded = load_config(&path);
+        let builtin = loaded.profiles.iter().find(|p| p.name == "Glimmer-128K-dflash").unwrap();
+        assert!(builtin.form.extra_args.contains("--vram-reserve off"), "stale builtin was not replaced");
+        assert!(loaded.profiles.iter().any(|p| p.name == "mine"), "user profiles must survive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

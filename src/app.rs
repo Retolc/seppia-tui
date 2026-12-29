@@ -259,6 +259,8 @@ pub struct App {
     pub help: bool,
     pub editing: Option<EditState>,
     pub dropdown: Option<Dropdown>,
+    /// True while a saved profile owns the form's memory fields.
+    pub profile_active: bool,
     pub settings_index: usize,
     pub settings_editing: Option<SettingsEdit>,
     pub profiles_index: usize,
@@ -299,6 +301,7 @@ impl App {
             help: false,
             editing: None,
             dropdown: None,
+            profile_active: false,
             settings_index: 0,
             settings_editing: None,
             profiles_index: 0,
@@ -331,14 +334,19 @@ impl App {
         self.form.port = self.settings.port;
         self.form.profile = self.settings.profile.clone();
         self.form.prefill_chunk = self.settings.prefill_chunk.clone();
-        self.form.kv_host_budget = self.settings.kv_host_budget.clone();
-        self.form.moe_host_budget = self.settings.moe_host_budget.clone();
-        self.form.vram_budget = budget_arg(
-            &self.settings.budget_mode,
-            self.settings.budget_percent,
-            self.settings.budget_mib,
-            self.gpu.as_ref().map(|g| g.total_mib),
-        );
+        // A loaded profile is authoritative for its memory fields: global
+        // settings must not stomp them (a GPU refresh silently reverted a
+        // profile's moe-host-budget off -> auto).
+        if !self.profile_active {
+            self.form.kv_host_budget = self.settings.kv_host_budget.clone();
+            self.form.moe_host_budget = self.settings.moe_host_budget.clone();
+            self.form.vram_budget = budget_arg(
+                &self.settings.budget_mode,
+                self.settings.budget_percent,
+                self.settings.budget_mib,
+                self.gpu.as_ref().map(|g| g.total_mib),
+            );
+        }
     }
 
     pub fn rescan(&mut self) {
@@ -347,6 +355,7 @@ impl App {
         let roots = effective_model_roots(&self.settings, &self.exe);
         self.models = scan_roots(&roots);
         self.selected = 0;
+        self.profile_active = false;
         if let Some(entry) = self.models.first() {
             self.form = template_for(entry);
             self.apply_settings();
@@ -383,6 +392,7 @@ impl App {
     pub fn select_model(&mut self, index: usize) {
         if let Some(entry) = self.models.get(index) {
             self.form = template_for(entry);
+            self.profile_active = false;
             self.apply_settings();
             self.dirty = true;
             self.plan = None;
@@ -587,6 +597,7 @@ impl App {
             }
         }
         self.form = form;
+        self.profile_active = true;
         self.dirty = true;
         self.plan = None;
         self.pane = Pane::Configure;
@@ -1000,6 +1011,7 @@ mod tests {
             help: false,
             editing: None,
             dropdown: None,
+            profile_active: false,
             settings_index: 0,
             settings_editing: None,
             profiles_index: 0,
@@ -1040,6 +1052,31 @@ mod tests {
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.selected, 0);
         assert_eq!(app.form.model_id, "alpha");
+    }
+
+    #[test]
+    fn apply_settings_does_not_stomp_loaded_profile() {
+        let mut app = test_app();
+        app.settings.moe_host_budget = "auto".into();
+        app.settings.kv_host_budget = "16G".into();
+        app.form.moe_host_budget = "off".into();
+        app.form.kv_host_budget = "auto".into();
+        app.profile_active = true;
+        app.apply_settings();
+        assert_eq!(app.form.moe_host_budget, "off");
+        assert_eq!(app.form.kv_host_budget, "auto");
+        // Without a profile, settings win again.
+        app.profile_active = false;
+        app.apply_settings();
+        assert_eq!(app.form.moe_host_budget, "auto");
+        assert_eq!(app.form.kv_host_budget, "16G");
+    }
+
+    #[test]
+    fn builtin_profile_carries_vram_reclaim_lever() {
+        let p = crate::config::builtin_profiles().into_iter().find(|p| p.name == "Glimmer-128K-dflash").unwrap();
+        assert!(p.form.extra_args.contains("--vram-reserve off"));
+        assert_eq!(p.form.moe_host_budget, "off");
     }
 
     #[test]
