@@ -1,7 +1,7 @@
 # seppia-tui
 
-A single-binary Rust TUI for [Seppia](https://github.com/Retolc/seppia) — a
-mid-manager between you and the `seppia` engine binary.
+A single-binary Rust TUI for the `seppia` engine binary — a mid-manager
+between you and it.
 
 Instead of remembering 30 flags and launching a server by hand:
 
