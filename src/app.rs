@@ -1,6 +1,7 @@
 //! App state: selected model, form, panes, background-message handling.
 
-use crate::config::{config_path, effective_model_roots, save_config, Settings};
+use crate::config::{config_path, effective_model_roots, exe_file_path, resolve_exe, save_config, Settings};
+use crate::launch::{parse_supported_flags, KNOWN_GOOD_FLAGS};
 use crate::discovery::{scan_roots, template_for, ModelEntry};
 use crate::gpu::{budget_arg, probe_nvidia_smi, GpuInfo};
 use crate::http::{get_json, snapshot_from_json, HealthSnapshot};
@@ -295,9 +296,34 @@ impl App {
         if let Some(entry) = self.models.first() {
             self.form = template_for(entry);
             self.apply_settings();
+        } else if exe_file_path(&self.exe).map_or(false, |p| p.is_file()) {
+            let scanned: Vec<String> = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+            self.status = format!(
+                "no models in {} — set Settings → model-roots (s) for your model folders",
+                scanned.join(", ")
+            );
+        } else {
+            // Root cause of the empty list: no concrete engine binary was
+            // found, so no default `models/` root could be derived.
+            self.status = "no models — seppia binary not found: set Settings → seppia-exe (s) or SEPPIA_EXE (models then default to <seppia>/models)".into();
         }
         self.dirty = true;
         self.plan = None;
+    }
+
+    /// Re-detect `seppia serve --help-all` flags for the current exe.
+    fn redetect_supported(&mut self) {
+        let detected = std::process::Command::new(&self.exe)
+            .arg("serve")
+            .arg("--help-all")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let flags = parse_supported_flags(&String::from_utf8_lossy(&out.stdout));
+                if flags.is_empty() { None } else { Some(flags) }
+            });
+        self.supported = detected.or_else(|| Some(KNOWN_GOOD_FLAGS.iter().map(|s| s.to_string()).collect()));
     }
 
     pub fn select_model(&mut self, index: usize) {
@@ -574,7 +600,13 @@ impl App {
         }
         self.apply_settings();
         self.save_settings();
-        if edit.field == SettingsField::ModelRoots {
+        if edit.field == SettingsField::SeppiaExe {
+            // Changing the engine must take effect immediately: re-resolve,
+            // re-detect flags, and rescan so <seppia>/models appears.
+            self.exe = resolve_exe(&self.settings);
+            self.redetect_supported();
+            self.rescan();
+        } else if edit.field == SettingsField::ModelRoots {
             self.rescan();
         }
     }

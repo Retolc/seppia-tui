@@ -79,7 +79,9 @@ pub fn resolve_exe(settings: &Settings) -> String {
             return exe;
         }
     }
-    // PATH search, then bare name.
+    // PATH search, then a bounded search near the working directory
+    // (cwd / ancestors / sibling folders, e.g. a sibling `seppia/bin/`),
+    // then bare name.
     if let Ok(path) = std::env::var("PATH") {
         for dir in path.split(std::path::MAIN_SEPARATOR) {
             for name in ["seppia.exe", "seppia"] {
@@ -90,12 +92,77 @@ pub fn resolve_exe(settings: &Settings) -> String {
             }
         }
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = find_exe_near(&cwd) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
     "seppia".into()
 }
 
+/// Probe `dir/bin/seppia*` and `dir/seppia*` (deterministic order).
+fn probe_exe(dir: &Path) -> Option<PathBuf> {
+    for rel in ["bin/seppia.exe", "bin/seppia", "seppia.exe", "seppia"] {
+        let candidate = dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Find `seppia` near `base`: the dir itself and up to two ancestors,
+/// then sibling folders of the parent (and their children), so a layout
+/// like `<Repos>/seppia-tui` next to `<Repos>/seppia/bin/seppia.exe`
+/// resolves without any hardcoded path.
+pub fn find_exe_near(base: &Path) -> Option<PathBuf> {
+    let mut chain = Vec::new();
+    let mut cur: Option<PathBuf> = Some(base.to_path_buf());
+    for _ in 0..3 {
+        let Some(d) = cur else { break };
+        chain.push(d.clone());
+        cur = d.parent().map(Path::to_path_buf);
+    }
+    for dir in &chain {
+        if let Some(found) = probe_exe(dir) {
+            return Some(found);
+        }
+    }
+    // Siblings of the parent: parent/<sibling>[/<child>]/bin/seppia.*
+    if let Some(parent) = base.parent() {
+        let mut siblings: Vec<PathBuf> = std::fs::read_dir(parent)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        siblings.sort();
+        for sibling in siblings {
+            if let Some(found) = probe_exe(&sibling) {
+                return Some(found);
+            }
+            let mut children: Vec<PathBuf> = std::fs::read_dir(&sibling)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            children.sort();
+            for child in children {
+                if let Some(found) = probe_exe(&child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the engine binary to a concrete file path, if possible.
-/// Bare names are searched on PATH (same order as `resolve_exe`).
-fn exe_file_path(exe: &str) -> Option<PathBuf> {
+/// Bare names are searched on PATH, then near the working directory.
+pub fn exe_file_path(exe: &str) -> Option<PathBuf> {
     let p = PathBuf::from(exe);
     if p.components().count() > 1 {
         return Some(p);
@@ -110,7 +177,7 @@ fn exe_file_path(exe: &str) -> Option<PathBuf> {
             }
         }
     }
-    None
+    std::env::current_dir().ok().and_then(|cwd| find_exe_near(&cwd))
 }
 
 /// Roots to scan for `*.gguf`.
@@ -209,6 +276,30 @@ mod tests {
         let mut s = default_settings();
         s.model_roots = vec!["/my/models".into()];
         assert_eq!(effective_model_roots(&s, "seppia"), vec![PathBuf::from("/my/models")]);
+    }
+
+    #[test]
+    fn find_exe_near_finds_sibling_bin() {
+        // Layout: <base>/work (cwd) and <base>/other/seppia/bin/seppia.exe
+        let dir = std::env::temp_dir().join(format!("seppia-tui-near-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = dir.join("other").join("seppia").join("bin").join("seppia.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        assert_eq!(find_exe_near(&dir.join("work")), Some(exe));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_exe_near_finds_own_bin() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-near2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = dir.join("bin").join("seppia.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(find_exe_near(&dir), Some(exe));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
