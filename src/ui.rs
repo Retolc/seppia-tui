@@ -174,11 +174,15 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_profiles(frame: &mut Frame, area: Rect, app: &App) {
+    let builtins: Vec<String> = crate::config::builtin_profiles().iter().map(|b| b.name.clone()).collect();
     let items: Vec<ListItem> = app
         .settings
         .profiles
         .iter()
-        .map(|p| ListItem::new(format!("{} — {}", p.name, p.form.model_id)))
+        .map(|p| {
+            let tag = if builtins.contains(&p.name) { " (built-in)" } else { "" };
+            ListItem::new(format!("{}{} — {}", p.name, tag, p.form.model_id))
+        })
         .collect();
     let mut state = ListState::default();
     if !app.settings.profiles.is_empty() {

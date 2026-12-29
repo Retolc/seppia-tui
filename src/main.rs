@@ -26,7 +26,38 @@ fn detect_supported_flags(exe: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Headless inspection: resolve a saved/built-in profile exactly like the
+/// Profiles pane does and print the form it fills plus the final argv.
+fn print_profile(name: Option<&str>) -> io::Result<()> {
+    let settings = load_config(&config_path());
+    let exe = resolve_exe(&settings);
+    let supported = detect_supported_flags(&exe)
+        .or_else(|| Some(KNOWN_GOOD_FLAGS.iter().map(|s| s.to_string()).collect()));
+    let mut app = App::new(settings, exe, supported);
+    let idx = match name {
+        Some(n) => app.settings.profiles.iter().position(|p| p.name == n),
+        None => Some(0),
+    };
+    let Some(idx) = idx else {
+        println!("no profile named {:?}", name);
+        return Ok(());
+    };
+    app.load_profile(idx);
+    let profile_name = app.settings.profiles[idx].name.clone();
+    println!("profile: {profile_name}");
+    println!("status: {}", app.status);
+    for field in seppia_tui::app::configure_fields().iter() {
+        println!("  {:<18} {}", seppia_tui::app::field_label(*field), seppia_tui::app::field_value(&app.form, *field));
+    }
+    println!("argv: {}", seppia_tui::launch::preview_command(&app.form, app.supported_ref()));
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--print-profile") {
+        return print_profile(args.get(2).map(String::as_str));
+    }
     let settings = load_config(&config_path());
     let exe = resolve_exe(&settings);
     let supported = detect_supported_flags(&exe)
