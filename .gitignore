@@ -1,0 +1,12 @@
+# Rust
+/target/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+
+# Local config (settings + saved profiles live here per plan §9, not committed)
+config.json

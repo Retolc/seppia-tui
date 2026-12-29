@@ -1,0 +1,16 @@
+[package]
+name = "seppia-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Rust TUI front-end for Seppia: pick a model, dry-run the GPU plan, launch seppia serve, watch live health."
+license = "MIT"
+
+[[bin]]
+name = "seppia-tui"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

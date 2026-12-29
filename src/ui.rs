@@ -1,0 +1,249 @@
+//! Rendering: header, three panes (stacked when narrow), footer, help overlay.
+
+use crate::app::{configure_fields, field_label, field_value, settings_fields, settings_label, settings_value, App};
+use crate::keys::{hints_for, Pane};
+use crate::launch::preview_command;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::Frame;
+
+fn inner_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    }
+}
+
+fn pane_block(title: &str, active: bool) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(if active {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        })
+        .title(title)
+}
+
+fn render_models(frame: &mut Frame, area: Rect, app: &App) {
+    let items: Vec<ListItem> = app
+        .models
+        .iter()
+        .map(|m| {
+            let markers = match (m.drafter_path.is_some(), m.vision_path.is_some()) {
+                (true, true) => " drafter ✓ vision ✓",
+                (true, false) => " drafter ✓",
+                (false, true) => " vision ✓",
+                (false, false) => " plain",
+            };
+            ListItem::new(format!("{} {markers}", m.display_name))
+        })
+        .collect();
+    let mut state = ListState::default();
+    if !app.models.is_empty() {
+        state.select(Some(app.selected));
+    }
+    frame.render_widget(pane_block("Models", app.pane == Pane::Models), area);
+    let inner = inner_rect(area);
+    frame.render_stateful_widget(List::default().items(items), inner, &mut state);
+}
+
+fn field_lines<T: Copy>(fields: &[T], selected: usize, label: fn(T) -> &'static str, value: fn(&App, T) -> String, app: &App) -> Vec<Line<'static>> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let line = Line::from(format!("{}: {}", label(*field), value(app, *field)));
+            if i == selected {
+                line.style(Style::default().add_modifier(Modifier::BOLD))
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+fn render_configure(frame: &mut Frame, area: Rect, app: &App) {
+    let mut lines = field_lines(
+        configure_fields(),
+        app.field_index,
+        field_label,
+        |app, f| {
+            if let Some(edit) = &app.editing {
+                if edit.field == f {
+                    return format!("{} (editing)", edit.buffer);
+                }
+            }
+            field_value(&app.form, f)
+        },
+        app,
+    );
+    if app.models.is_empty() {
+        lines.insert(0, Line::from("(no models found — press r to rescan, check Settings roots)"));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(pane_block("Configure", app.pane == Pane::Configure)),
+        area,
+    );
+}
+
+fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
+    let lines = field_lines(
+        settings_fields(),
+        app.settings_index,
+        settings_label,
+        |app, f| {
+            if let Some(edit) = &app.settings_editing {
+                if edit.field == f {
+                    return format!("{} (editing)", edit.buffer);
+                }
+            }
+            settings_value(&app.settings, f)
+        },
+        app,
+    );
+    frame.render_widget(
+        Paragraph::new(lines).block(pane_block("Settings", app.pane == Pane::Settings)),
+        area,
+    );
+}
+
+fn render_profiles(frame: &mut Frame, area: Rect, app: &App) {
+    let items: Vec<ListItem> = app
+        .settings
+        .profiles
+        .iter()
+        .map(|p| ListItem::new(format!("{} — {}", p.name, p.form.model_id)))
+        .collect();
+    let mut state = ListState::default();
+    if !app.settings.profiles.is_empty() {
+        state.select(Some(app.profiles_index));
+    }
+    frame.render_widget(pane_block("Profiles (Enter load · Space save)", app.pane == Pane::Profiles), area);
+    frame.render_stateful_widget(List::default().items(items), inner_rect(area), &mut state);
+}
+
+fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
+    let plan_line = match &app.plan {
+        Some(p) if p.feasible => "plan: FEASIBLE".to_string(),
+        Some(p) => format!("plan: INFEASIBLE{}", p.shortfall_mib.map_or(String::new(), |s| format!(" (shortfall {s} MiB)"))),
+        None => "plan: not run yet (d = dry-run)".to_string(),
+    };
+    let health_line = format!(
+        "ready={} model={} kv={} drafter={} waiting={:?} running={:?}",
+        app.health.ready,
+        app.health.model_id.as_deref().unwrap_or("—"),
+        app.health.kv_format.as_deref().unwrap_or("—"),
+        app.health.drafter_kind.as_deref().unwrap_or("—"),
+        app.health.waiting,
+        app.health.running,
+    );
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!("seppia serve {}", preview_command(&app.form, app.supported_ref()).strip_prefix("seppia serve ").unwrap_or("").to_string())),
+        Line::from(plan_line),
+        Line::from(health_line),
+        Line::from("— log —"),
+    ];
+    // Keep only the last lines that fit below the 4 header lines.
+    let keep = area.height.saturating_sub(4).max(0) as usize;
+    let start = app.log.len().saturating_sub(keep);
+    lines.extend(app.log[start..].iter().map(|l| Line::from(l.clone())));
+    frame.render_widget(
+        Paragraph::new(lines).block(pane_block("Preview + Status", app.pane == Pane::Preview)),
+        area,
+    );
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let hints: Vec<Span> = hints_for(app.pane)
+        .iter()
+        .flat_map(|(k, desc)| [Span::raw(format!("{k} {desc}")), Span::raw(" · ")])
+        .collect();
+    let mut line = Line::from(hints);
+    line.spans.pop();
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_help(frame: &mut Frame, area: Rect) {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(25), Constraint::Percentage(50), Constraint::Percentage(25)])
+        .split(area);
+    let horizontal = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(20), Constraint::Percentage(60), Constraint::Percentage(20)])
+        .split(vertical[1]);
+    let text = [
+        "Tab / Shift+Tab — next / previous pane",
+        "j/k or arrows — move selection",
+        "Enter / Space — edit selected field (cycle options, or type text)",
+        "d — dry-run: seppia plan --gpu-plan",
+        "l / ! — launch immediately (no safeguards)",
+        "s — settings   p — profiles   r — rescan   ? — help",
+        "q / Ctrl+C — stop child cleanly, then quit",
+    ]
+    .join("\n");
+    frame.render_widget(
+        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Help")),
+        horizontal[1],
+    );
+}
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(3)])
+        .split(area);
+
+    let gpu_text = match &app.gpu {
+        Some(g) => format!("{} {} MiB · free {} MiB", g.name, g.total_mib, g.free_mib),
+        None => "GPU: unknown".to_string(),
+    };
+    let state_text = if app.running.is_some() {
+        format!("▶ running (pid {})", app.running.as_ref().map(|r| r.pid).unwrap_or(0))
+    } else {
+        "● idle".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(format!("seppia-tui  ·  {gpu_text}  ·  {state_text}  ·  {}", app.status))
+            .block(Block::default().borders(Borders::ALL)),
+        chunks[0],
+    );
+
+    if area.width >= 80 {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(25), Constraint::Percentage(35), Constraint::Percentage(40)])
+            .split(chunks[1]);
+        render_models(frame, panes[0], app);
+        render_middle(frame, panes[1], app);
+        render_preview(frame, panes[2], app);
+    } else {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(33), Constraint::Percentage(33), Constraint::Percentage(34)])
+            .split(chunks[1]);
+        render_models(frame, panes[0], app);
+        render_middle(frame, panes[1], app);
+        render_preview(frame, panes[2], app);
+    }
+
+    render_footer(frame, chunks[2], app);
+
+    if app.help {
+        render_help(frame, area);
+    }
+}
+
+fn render_middle(frame: &mut Frame, area: Rect, app: &App) {
+    match app.pane {
+        Pane::Settings => render_settings(frame, area, app),
+        Pane::Profiles => render_profiles(frame, area, app),
+        _ => render_configure(frame, area, app),
+    }
+}

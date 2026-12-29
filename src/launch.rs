@@ -1,0 +1,397 @@
+//! Form -> argv, dry-run (`plan --gpu-plan`), launch, guards.
+
+use crate::gpu::GpuInfo;
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Form {
+    pub model_path: String,
+    pub model_id: String,
+    pub ctx: String,
+    pub drafter: String,
+    pub drafter_path: Option<String>,
+    pub kv_quant: String,
+    pub vision: String,
+    pub vision_path: Option<String>,
+    pub embed_host: String,
+    pub kv_grow: bool,
+    pub kv_resident: String,
+    pub kv_disk: String,
+    pub kv_host_budget: String,
+    pub moe_host_budget: String,
+    pub vram_budget: String,
+    pub host: String,
+    pub port: u16,
+    pub profile: String,
+    pub prefill_chunk: Option<String>,
+    pub draft_tokens: Option<String>,
+    pub min_confidence: Option<String>,
+    pub max_batch: String,
+    pub checkpoint_slots: String,
+    pub extra_args: String,
+}
+
+impl Default for Form {
+    fn default() -> Self {
+        Self {
+            model_path: String::new(),
+            model_id: String::new(),
+            ctx: "262144".into(),
+            drafter: "auto".into(),
+            drafter_path: None,
+            kv_quant: "seal2".into(),
+            vision: "dynamic".into(),
+            vision_path: None,
+            embed_host: "auto".into(),
+            kv_grow: true,
+            kv_resident: "auto".into(),
+            kv_disk: "off".into(),
+            kv_host_budget: "auto".into(),
+            moe_host_budget: "auto".into(),
+            vram_budget: "auto".into(),
+            host: "127.0.0.1".into(),
+            port: 8003,
+            profile: "auto".into(),
+            prefill_chunk: None,
+            draft_tokens: None,
+            min_confidence: None,
+            max_batch: "auto".into(),
+            checkpoint_slots: "auto".into(),
+            extra_args: String::new(),
+        }
+    }
+}
+
+pub const KNOWN_GOOD_FLAGS: &[&str] = &[
+    "--quant", "--ctx", "--drafter", "--drafter-path", "--vision", "--vision-path",
+    "--embed-host", "--kv-grow", "--kv-resident", "--kv-host-budget", "--vram-budget",
+    "--gpu-plan", "--kv-disk", "--device", "--profile", "--prefill-chunk",
+    "--moe-host-budget", "--spill-mode", "--vram-reserve", "--draft-tokens",
+    "--min-confidence", "--max-batch", "--checkpoint-slots", "--host", "--port",
+    "--model-id", "--stats-history", "--no-vision",
+];
+
+fn is_supported(supported: Option<&[String]>, flag: &str) -> bool {
+    match supported {
+        None => true,
+        Some(list) => list.iter().any(|f| f == flag),
+    }
+}
+
+fn push_flag(argv: &mut Vec<String>, supported: Option<&[String]>, flag: &str, value: &str) {
+    if is_supported(supported, flag) {
+        argv.push(flag.to_string());
+        argv.push(value.to_string());
+    }
+}
+
+pub fn parse_supported_flags(help_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in help_text.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("--") {
+            let flag = format!("--{}", rest.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or(""));
+            if flag != "--help" && flag != "--help-all" && !flag.ends_with("--") && !out.contains(&flag) {
+                out.push(flag);
+            }
+        }
+    }
+    out
+}
+
+pub fn engine_argv(form: &Form, supported: Option<&[String]>) -> Vec<String> {
+    let mut argv = Vec::new();
+    if !form.model_path.is_empty() {
+        argv.push(form.model_path.clone());
+    }
+    push_flag(&mut argv, supported, "--ctx", &form.ctx);
+    push_flag(&mut argv, supported, "--drafter", &form.drafter);
+    if let Some(p) = &form.drafter_path {
+        if !p.is_empty() {
+            push_flag(&mut argv, supported, "--drafter-path", p);
+        }
+    }
+    // --quant: drafter quant only when a drafter is in play (plan §8).
+    let quant = if form.drafter != "none" {
+        format!("drafter=int4,kv={}", form.kv_quant)
+    } else {
+        format!("kv={}", form.kv_quant)
+    };
+    push_flag(&mut argv, supported, "--quant", &quant);
+    if form.vision == "off" {
+        if is_supported(supported, "--no-vision") {
+            argv.push("--no-vision".into());
+        } else {
+            // Older builds without --no-vision take --vision off.
+            push_flag(&mut argv, supported, "--vision", "off");
+        }
+    } else {
+        push_flag(&mut argv, supported, "--vision", &form.vision);
+    }
+    if let Some(p) = &form.vision_path {
+        if !p.is_empty() {
+            push_flag(&mut argv, supported, "--vision-path", p);
+        }
+    }
+    push_flag(&mut argv, supported, "--embed-host", &form.embed_host);
+    if is_supported(supported, "--kv-grow") {
+        argv.push("--kv-grow".into());
+        argv.push(if form.kv_grow { "on".into() } else { "off".into() });
+    }
+    push_flag(&mut argv, supported, "--kv-resident", &form.kv_resident);
+    push_flag(&mut argv, supported, "--kv-host-budget", &form.kv_host_budget);
+    push_flag(&mut argv, supported, "--vram-budget", &form.vram_budget);
+    push_flag(&mut argv, supported, "--kv-disk", &form.kv_disk);
+    push_flag(&mut argv, supported, "--moe-host-budget", &form.moe_host_budget);
+    push_flag(&mut argv, supported, "--profile", &form.profile);
+    if let Some(v) = &form.prefill_chunk {
+        push_flag(&mut argv, supported, "--prefill-chunk", v);
+    }
+    if let Some(v) = &form.draft_tokens {
+        push_flag(&mut argv, supported, "--draft-tokens", v);
+    }
+    if let Some(v) = &form.min_confidence {
+        push_flag(&mut argv, supported, "--min-confidence", v);
+    }
+    push_flag(&mut argv, supported, "--max-batch", &form.max_batch);
+    push_flag(&mut argv, supported, "--checkpoint-slots", &form.checkpoint_slots);
+    argv.extend(form.extra_args.split_whitespace().map(str::to_string));
+    argv
+}
+
+pub fn serve_argv(form: &Form, supported: Option<&[String]>) -> Vec<String> {
+    let mut argv = engine_argv(form, supported);
+    push_flag(&mut argv, supported, "--host", &form.host);
+    push_flag(&mut argv, supported, "--port", &form.port.to_string());
+    if !form.model_id.is_empty() {
+        push_flag(&mut argv, supported, "--model-id", &form.model_id);
+    }
+    argv
+}
+
+pub fn plan_argv(form: &Form, supported: Option<&[String]>) -> Vec<String> {
+    let mut argv = engine_argv(form, supported);
+    argv.push("--gpu-plan".into());
+    argv
+}
+
+pub fn preview_command(form: &Form, supported: Option<&[String]>) -> String {
+    let args: Vec<String> = serve_argv(form, supported)
+        .into_iter()
+        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a })
+        .collect();
+    format!("seppia serve {}", args.join(" "))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanResult {
+    pub feasible: bool,
+    pub shortfall_mib: Option<f64>,
+    pub raw: String,
+}
+
+pub fn parse_plan_output(text: &str, exit_code: i32) -> PlanResult {
+    let infeasible = text.contains("INFEASIBLE");
+    let feasible = text.contains("GPU Memory Plan: FEASIBLE") && !infeasible;
+    let shortfall_mib = text
+        .split("shortfall=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|s| s.parse::<f64>().ok());
+    PlanResult {
+        feasible: feasible || (!infeasible && exit_code == 0 && shortfall_mib.is_none() && text.contains("GPU Memory Plan")),
+        shortfall_mib,
+        raw: text.to_string(),
+    }
+}
+
+pub fn run_plan(exe: &str, form: &Form, supported: Option<&[String]>) -> PlanResult {
+    match Command::new(exe).arg("plan").args(plan_argv(form, supported)).output() {
+        Ok(out) => {
+            let mut raw = String::from_utf8_lossy(&out.stdout).into_owned();
+            raw.push_str(&String::from_utf8_lossy(&out.stderr));
+            parse_plan_output(&raw, out.status.code().unwrap_or(-1))
+        }
+        Err(e) => PlanResult { feasible: false, shortfall_mib: None, raw: format!("failed to run {exe}: {e}") },
+    }
+}
+
+pub struct RunningChild {
+    pub child: Child,
+    pub pid: u32,
+    pub started: Instant,
+}
+
+pub fn spawn_serve(exe: &str, form: &Form, supported: Option<&[String]>, log_tx: Sender<String>) -> std::io::Result<RunningChild> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve").args(serve_argv(form, supported)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let pipes: Vec<Box<dyn std::io::Read + Send>> = [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for pipe in pipes {
+        let tx = log_tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                if let Ok(line) = line {
+                    let _ = tx.send(line);
+                }
+            }
+        });
+    }
+    Ok(RunningChild { child, pid, started: Instant::now() })
+}
+
+pub fn stop_child(running: &mut RunningChild) -> std::io::Result<()> {
+    let _ = running.child.kill();
+    running.child.wait().map(|_| ())
+}
+
+pub fn another_seppia_running() -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq seppia.exe"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("seppia.exe"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("pgrep").arg("-x").arg("seppia").output().map(|o| o.status.success()).unwrap_or(false)
+    }
+}
+
+pub fn check_guards(gpu: Option<&GpuInfo>, port_bound: bool, other_running: bool, guard_free_mib: u64) -> Option<String> {
+    if other_running {
+        return Some("another seppia.exe is already running — stop it first".into());
+    }
+    if port_bound {
+        return Some("port is already bound".into());
+    }
+    if let Some(gpu) = gpu {
+        if !crate::gpu::guard_ok(gpu.free_mib, guard_free_mib) {
+            return Some(format!("GPU guard: only {} MiB free (< {} MiB guard)", gpu.free_mib, guard_free_mib));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form() -> Form {
+        Form {
+            model_path: "/models/claude.gguf".into(),
+            model_id: "claude".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn engine_argv_starts_with_model_and_engine_flags() {
+        let argv = engine_argv(&form(), None);
+        assert_eq!(argv[0], "/models/claude.gguf");
+        assert!(argv.contains(&"--ctx".to_string()));
+        assert!(argv.contains(&"262144".to_string()));
+        assert!(argv.contains(&"--drafter".to_string()));
+        assert!(argv.contains(&"drafter=int4,kv=seal2".to_string()));
+        assert!(!argv.contains(&"--host".to_string()));
+    }
+
+    #[test]
+    fn serve_argv_adds_host_port_model_id() {
+        let argv = serve_argv(&form(), None);
+        assert!(argv.contains(&"--host".to_string()));
+        assert!(argv.contains(&"--port".to_string()));
+        assert!(argv.contains(&"8003".to_string()));
+        assert!(argv.contains(&"--model-id".to_string()));
+        assert!(argv.contains(&"claude".to_string()));
+    }
+
+    #[test]
+    fn plan_argv_is_engine_plus_gpu_plan() {
+        let argv = plan_argv(&form(), None);
+        assert_eq!(argv.last().unwrap(), "--gpu-plan");
+        assert!(!argv.contains(&"--host".to_string()));
+    }
+
+    #[test]
+    fn drafter_none_uses_kv_only_quant_and_no_vision() {
+        let f = Form { drafter: "none".into(), vision: "off".into(), ..form() };
+        let argv = engine_argv(&f, None);
+        assert!(argv.contains(&"kv=seal2".to_string()));
+        assert!(argv.contains(&"--no-vision".to_string()));
+        // Fallback list must also keep --no-vision.
+        let supported: Vec<String> = KNOWN_GOOD_FLAGS.iter().map(|s| s.to_string()).collect();
+        let argv = engine_argv(&f, Some(&supported));
+        assert!(argv.contains(&"--no-vision".to_string()));
+    }
+
+    #[test]
+    fn extra_args_appended_verbatim() {
+        let f = Form { extra_args: "--spill-mode hybrid --device 0".into(), ..form() };
+        let argv = serve_argv(&f, None);
+        assert!(argv.contains(&"--spill-mode".to_string()));
+        assert!(argv.contains(&"hybrid".to_string()));
+    }
+
+    #[test]
+    fn unsupported_flags_are_filtered() {
+        let supported = vec!["--ctx".to_string()];
+        let argv = engine_argv(&form(), Some(&supported));
+        assert!(argv.contains(&"--ctx".to_string()));
+        assert!(!argv.contains(&"--drafter".to_string()));
+    }
+
+    #[test]
+    fn parses_infeasible_with_shortfall() {
+        let raw = "GPU Memory Plan: INFEASIBLE (insufficient VRAM)\n  requested_kv_format=seal2 ctx=0 shortfall=14230.4 MiB\n";
+        let r = parse_plan_output(raw, 2);
+        assert!(!r.feasible);
+        assert_eq!(r.shortfall_mib, Some(14230.4));
+    }
+
+    #[test]
+    fn parses_feasible() {
+        let r = parse_plan_output("GPU Memory Plan: FEASIBLE\n", 0);
+        assert!(r.feasible);
+        assert_eq!(r.shortfall_mib, None);
+    }
+
+    #[test]
+    fn no_verdict_exit_two_is_infeasible() {
+        assert!(!parse_plan_output("boom", 2).feasible);
+    }
+
+    #[test]
+    fn parses_supported_flags_from_help() {
+        let flags = parse_supported_flags("options:\n  --ctx N|auto\n  --drafter {auto,none}\n  --help            show\n");
+        assert!(flags.contains(&"--ctx".to_string()));
+        assert!(flags.contains(&"--drafter".to_string()));
+        assert!(!flags.contains(&"--help".to_string()));
+    }
+
+    #[test]
+    fn guards_block_on_low_free_vram() {
+        let gpu = GpuInfo { name: "Test GPU".into(), total_mib: 16384, used_mib: 12900, free_mib: 3484 };
+        assert!(check_guards(Some(&gpu), false, false, 14000).is_some());
+    }
+
+    #[test]
+    fn guards_block_on_port_and_other_process() {
+        assert!(check_guards(None, true, false, 14000).is_some());
+        assert!(check_guards(None, false, true, 14000).is_some());
+        assert!(check_guards(None, false, false, 14000).is_none());
+    }
+}
