@@ -339,6 +339,16 @@ mod tests {
     }
 
     #[test]
+    fn draft_tokens_emitted_when_set() {
+        let f = Form { draft_tokens: Some("2".into()), ..form() };
+        let argv = engine_argv(&f, None);
+        let pos = argv.iter().position(|a| a == "--draft-tokens").unwrap();
+        assert_eq!(argv[pos + 1], "2");
+        // Unset (None) omits the flag entirely.
+        assert!(!engine_argv(&form(), None).contains(&"--draft-tokens".to_string()));
+    }
+
+    #[test]
     fn extra_args_appended_verbatim() {
         let f = Form { extra_args: "--spill-mode hybrid --device 0".into(), ..form() };
         let argv = serve_argv(&f, None);

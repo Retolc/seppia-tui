@@ -46,8 +46,9 @@ pub fn default_settings() -> Settings {
         moe_host_budget: "auto".into(),
         profile: "auto".into(),
         prefill_chunk: None,
-        // No PC-specific defaults: users set their own model roots in
-        // Settings (model-roots) or by editing config.json.
+        // No PC-specific defaults: explicit roots come from Settings
+        // (model-roots) or config.json; otherwise the engine's own
+        // `models/` folder is derived from the engine location.
         model_roots: vec![],
         profiles: vec![],
     }
@@ -90,6 +91,56 @@ pub fn resolve_exe(settings: &Settings) -> String {
         }
     }
     "seppia".into()
+}
+
+/// Resolve the engine binary to a concrete file path, if possible.
+/// Bare names are searched on PATH (same order as `resolve_exe`).
+fn exe_file_path(exe: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(exe);
+    if p.components().count() > 1 {
+        return Some(p);
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(std::path::MAIN_SEPARATOR) {
+            for name in ["seppia.exe", "seppia"] {
+                let candidate = PathBuf::from(dir).join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Roots to scan for `*.gguf`.
+///
+/// Explicit user roots (Settings `model-roots` / `config.json`) always win.
+/// Otherwise default to the engine's own `models/` folder: if the engine
+/// lives in `<seppia>/bin/`, scan `<seppia>/models/`; if it lives directly
+/// in `<seppia>/`, scan `<seppia>/models/`. This is derived from the user's
+/// own engine location — never a hardcoded path.
+pub fn effective_model_roots(settings: &Settings, exe: &str) -> Vec<PathBuf> {
+    if !settings.model_roots.is_empty() {
+        return settings.model_roots.iter().map(PathBuf::from).collect();
+    }
+    let Some(exe_path) = exe_file_path(exe) else {
+        return Vec::new();
+    };
+    let Some(dir) = exe_path.parent() else {
+        return Vec::new();
+    };
+    let root = if dir.file_name().map_or(false, |n| n == "bin") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    let models = root.join("models");
+    if models.is_dir() {
+        vec![models]
+    } else {
+        vec![root.to_path_buf()]
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -139,6 +190,25 @@ mod tests {
         save_config(&p, &s).unwrap();
         assert_eq!(load_config(&p), s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_roots_default_to_engine_models_folder() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seppia").join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("seppia").join("models")).unwrap();
+        let exe = dir.join("seppia").join("bin").join("seppia.exe");
+        let roots = effective_model_roots(&default_settings(), &exe.to_string_lossy());
+        assert_eq!(roots, vec![dir.join("seppia").join("models")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_roots_respect_explicit_settings() {
+        let mut s = default_settings();
+        s.model_roots = vec!["/my/models".into()];
+        assert_eq!(effective_model_roots(&s, "seppia"), vec![PathBuf::from("/my/models")]);
     }
 
     #[test]

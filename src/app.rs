@@ -1,6 +1,6 @@
 //! App state: selected model, form, panes, background-message handling.
 
-use crate::config::{config_path, save_config, Settings};
+use crate::config::{config_path, effective_model_roots, save_config, Settings};
 use crate::discovery::{scan_roots, template_for, ModelEntry};
 use crate::gpu::{budget_arg, probe_nvidia_smi, GpuInfo};
 use crate::http::{get_json, snapshot_from_json, HealthSnapshot};
@@ -8,7 +8,6 @@ use crate::keys::Pane;
 use crate::launch::{run_plan, spawn_serve, stop_child, PlanResult, RunningChild};
 use crate::launch::Form;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -288,7 +287,9 @@ impl App {
     }
 
     pub fn rescan(&mut self) {
-        let roots: Vec<PathBuf> = self.settings.model_roots.iter().map(PathBuf::from).collect();
+        // Explicit model-roots win; otherwise fall back to the engine's
+        // own `models/` folder derived from the resolved exe location.
+        let roots = effective_model_roots(&self.settings, &self.exe);
         self.models = scan_roots(&roots);
         self.selected = 0;
         if let Some(entry) = self.models.first() {
@@ -452,11 +453,14 @@ impl App {
         let current = field_value(&self.form, field);
         let changed = match field {
             Field::ModelId | Field::DrafterPath | Field::VisionPath | Field::PrefillChunk
-            | Field::DraftTokens | Field::MinConfidence | Field::Host | Field::Port | Field::ExtraArgs => {
+            | Field::MinConfidence | Field::Host | Field::Port | Field::ExtraArgs => {
                 self.editing = Some(EditState { field, buffer: current });
                 return;
             }
-            Field::Ctx => Some(cycle_in(&["auto", "4096", "16384", "65536", "262144", "524288", "1048576"], &current)),
+            Field::Ctx => Some(cycle_in(&["auto", "4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288", "1048576"], &current)),
+            // Draft-token count (e.g. MTP/drafter depth): cycle, don't type.
+            // "" = unset (flag omitted), then 1, 2, 3, 4, 6, 8.
+            Field::DraftTokens => Some(cycle_in(&["", "1", "2", "3", "4", "6", "8"], &current)),
             Field::Drafter => Some(cycle_in(&["auto", "none", "dspark", "dflash2", "mtp", "suffix", "hybrid"], &current)),
             Field::KvQuant => Some(cycle_in(&["seal2", "seal3", "seal42", "seal4", "int8", "fp8", "bf16", "k8v4", "int4", "fp4"], &current)),
             Field::Vision => Some(cycle_in(&["auto", "on", "off", "resident", "dynamic"], &current)),
@@ -492,6 +496,7 @@ impl App {
                 Field::Profile => self.form.profile = value,
                 Field::MaxBatch => self.form.max_batch = value,
                 Field::CheckpointSlots => self.form.checkpoint_slots = value,
+                Field::DraftTokens => self.form.draft_tokens = if value.is_empty() { None } else { Some(value) },
                 _ => {}
             }
         }

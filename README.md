@@ -32,9 +32,12 @@ The app ships with **no default paths**. Point it at your own setup:
    - the `SEPPIA_EXE` environment variable
    - `seppia` / `seppia.exe` on `PATH`
 2. **Model folders** — Settings (`s` → `model-roots`, comma-separated) or
-   `model_roots` in `config.json`. The app scans those roots (depth ≤ 4)
-   for `*.gguf`, pairing `dflash-*.gguf` drafters and `mmproj-*.gguf`
-   vision files. Press `r` to rescan after changing roots.
+   `model_roots` in `config.json`. When none are set, the app defaults to
+   the engine's own `models/` folder next to the resolved `seppia`
+   binary (e.g. `<seppia>/models/` when the binary is in `<seppia>/bin/`).
+   The app scans those roots (depth ≤ 4) for `*.gguf`, pairing
+   `dflash-*.gguf` drafters and `mmproj-*.gguf` vision files. Press `r`
+   to rescan after changing roots.
 3. Budgets, host, and port are editable in Settings (`s`) and saved to
    `config.json` in the working directory.
 
