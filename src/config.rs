@@ -61,7 +61,34 @@ pub fn default_settings() -> Settings {
 /// paths, the model is resolved by id from discovery at load time, so a
 /// profile for a given model exists out of the box on every machine.
 pub fn builtin_profiles() -> Vec<SavedProfile> {
-    vec![SavedProfile {
+    vec![
+        // Measured on a free 16 GB card (RTX 5080): this configuration
+        // reaches ready=true. With a dflash2 drafter loaded, open_engine
+        // refuses at every context tested (8K..128K) on 16 GB in this
+        // engine build, so the guaranteed-loads profile runs without one.
+        SavedProfile {
+            name: "Glimmer-128K".into(),
+            form: Form {
+                model_path: String::new(),
+                model_id: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S".into(),
+                ctx: "131072".into(),
+                drafter: "none".into(),
+                drafter_path: None,
+                kv_quant: "seal4".into(),
+                vision: "off".into(),
+                vision_path: None,
+                embed_host: "on".into(),
+                kv_grow: true,
+                kv_resident: "off".into(),
+                kv_disk: "auto".into(),
+                kv_host_budget: "auto".into(),
+                moe_host_budget: "off".into(),
+                vram_budget: "auto".into(),
+                extra_args: "--vram-reserve off".into(),
+                ..Default::default()
+            },
+        },
+        SavedProfile {
         name: "Glimmer-128K-dflash".into(),
         form: Form {
             model_path: String::new(),
@@ -311,6 +338,17 @@ pub fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_16gb_guaranteed_profile_exists() {
+        let p = builtin_profiles().into_iter().find(|p| p.name == "Glimmer-128K").expect("16GB profile");
+        assert_eq!(p.form.drafter, "none");
+        assert_eq!(p.form.ctx, "131072");
+        assert_eq!(p.form.kv_quant, "seal4");
+        assert!(p.form.extra_args.contains("--vram-reserve off"));
+        // The dflash variant remains for cards with headroom.
+        assert!(builtin_profiles().iter().any(|p| p.name == "Glimmer-128K-dflash"));
+    }
 
     #[test]
     fn builtin_glimmer_profile_ships_machine_independent() {

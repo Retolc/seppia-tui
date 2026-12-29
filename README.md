@@ -56,6 +56,21 @@ seal3 seal2` only. When a dry-run rejects your choice, the status line shows
 KV parked on NVMe (`--kv-disk auto`) lands in `$SEPPIA_KV_DISK_DIR` or
 `~/.cache/seppia/kv`.
 
+### Measured reality on 16 GB cards (RTX 5080)
+
+Two built-in Glimmer profiles ship, both machine-independent:
+
+- **`Glimmer-128K`** — verified `ready=true` on a free 16 GB card: 128K ctx,
+  seal4 KV, vision off, `embed-host on`, `kv-disk auto`, `--vram-reserve off`,
+  **no drafter**.
+- **`Glimmer-128K-dflash`** — same plus dflash2. Measured on a free 16 GB
+  card: `open_engine` refuses at every context tested (8K, 16K, 32K, 64K,
+  128K) with every KV/spill/batch lever; the drafter's reservation does not
+  fit next to the weights in this engine build. Use it on cards with headroom.
+
+Other runtimes (e.g. Strata) reserve VRAM differently and can load the same
+weights with a drafter on 16 GB; that is a runtime property, not a config one.
+
 ### VRAM math and other GPU apps
 
 Dense weights must reside in VRAM in this engine build — no flag or env var
