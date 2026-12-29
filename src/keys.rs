@@ -50,6 +50,7 @@ pub fn hints_for(pane: Pane) -> &'static [(&'static str, &'static str)] {
             ("j/k", "move"),
             ("Enter", "load profile"),
             ("Space", "save current"),
+            ("x/Delete", "delete profile"),
             ("q", "quit/stop"),
         ],
     }

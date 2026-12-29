@@ -49,7 +49,16 @@ fn render_models(frame: &mut Frame, area: Rect, app: &App) {
     }
     frame.render_widget(pane_block("Models", app.pane == Pane::Models), area);
     let inner = inner_rect(area);
-    frame.render_stateful_widget(List::default().items(items), inner, &mut state);
+    // Without an explicit highlight style/symbol, ListState::select is
+    // invisible — the selected row looked identical to every other row.
+    frame.render_stateful_widget(
+        List::default()
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("▶ ")
+            .items(items),
+        inner,
+        &mut state,
+    );
 }
 
 fn field_lines<T: Copy>(fields: &[T], selected: usize, label: fn(T) -> &'static str, value: fn(&App, T) -> String, app: &App) -> Vec<Line<'static>> {
@@ -123,8 +132,15 @@ fn render_profiles(frame: &mut Frame, area: Rect, app: &App) {
     if !app.settings.profiles.is_empty() {
         state.select(Some(app.profiles_index));
     }
-    frame.render_widget(pane_block("Profiles (Enter load · Space save)", app.pane == Pane::Profiles), area);
-    frame.render_stateful_widget(List::default().items(items), inner_rect(area), &mut state);
+    frame.render_widget(pane_block("Profiles (Enter load · Space save · x/Delete delete)", app.pane == Pane::Profiles), area);
+    frame.render_stateful_widget(
+        List::default()
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("▶ ")
+            .items(items),
+        inner_rect(area),
+        &mut state,
+    );
 }
 
 fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
@@ -184,6 +200,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         "d — dry-run: seppia plan --gpu-plan",
         "l / ! — launch immediately (no safeguards)",
         "s — settings   p — profiles   r — rescan   ? — help",
+        "Models: j/k / arrows live-select (Configure updates immediately)",
+        "Profiles: x / Delete — delete selected profile",
         "q / Ctrl+C — stop child cleanly, then quit",
     ]
     .join("\n");

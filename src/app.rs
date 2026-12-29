@@ -474,6 +474,17 @@ impl App {
         }
     }
 
+    pub fn delete_profile(&mut self, index: usize) {
+        let Some(name) = self.settings.profiles.get(index).map(|p| p.name.clone()) else {
+            return;
+        };
+        self.settings.profiles.remove(index);
+        // Keep the cursor on a valid row after the list shrinks.
+        self.profiles_index = self.profiles_index.min(self.settings.profiles.len().saturating_sub(1));
+        self.save_settings();
+        self.status = format!("deleted profile {name}");
+    }
+
     fn cycle_field(&mut self) {
         let field = configure_fields()[self.field_index % configure_fields().len()];
         let current = field_value(&self.form, field);
@@ -707,7 +718,13 @@ impl App {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 match self.pane {
-                    Pane::Models => self.selected = (self.selected + 1).min(self.models.len().saturating_sub(1)),
+                    // Live-select: load the highlighted model immediately so
+                    // Configure/Preview reflect the arrow position, not just
+                    // the last Enter.
+                    Pane::Models => {
+                        self.selected = (self.selected + 1).min(self.models.len().saturating_sub(1));
+                        self.select_model(self.selected);
+                    }
                     Pane::Configure => {
                         self.field_index = (self.field_index + 1) % configure_fields().len();
                     }
@@ -723,7 +740,10 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 match self.pane {
-                    Pane::Models => self.selected = self.selected.saturating_sub(1),
+                    Pane::Models => {
+                        self.selected = self.selected.saturating_sub(1);
+                        self.select_model(self.selected);
+                    }
                     Pane::Configure => {
                         self.field_index = self.field_index.saturating_sub(1);
                     }
@@ -755,6 +775,12 @@ impl App {
                 }
                 false
             }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if self.pane == Pane::Profiles {
+                    self.delete_profile(self.profiles_index);
+                }
+                false
+            }
             KeyCode::Char('d') => {
                 self.do_dry_run();
                 false
@@ -780,6 +806,103 @@ impl App {
                 false
             }
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{default_settings, SavedProfile};
+    use crate::discovery::ModelEntry;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use std::path::PathBuf;
+
+    fn test_app() -> App {
+        let (msg_tx, rx) = channel();
+        let (log_tx, log_rx) = channel();
+        App {
+            settings: default_settings(),
+            exe: "seppia".into(),
+            supported: None,
+            models: Vec::new(),
+            selected: 0,
+            form: Form::default(),
+            field_index: 0,
+            pane: Pane::Models,
+            log: Vec::new(),
+            plan: None,
+            dirty: false,
+            health: HealthSnapshot::default(),
+            gpu: None,
+            running: None,
+            status: "idle".into(),
+            help: false,
+            editing: None,
+            settings_index: 0,
+            settings_editing: None,
+            profiles_index: 0,
+            monitor_stop: Arc::new(AtomicBool::new(false)),
+            monitor_handle: None,
+            rx,
+            log_rx,
+            log_tx,
+            msg_tx,
+            quit: false,
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent { code, modifiers: KeyModifiers::NONE, kind: KeyEventKind::Press, state: KeyEventState::NONE }
+    }
+
+    fn entry(model_id: &str) -> ModelEntry {
+        ModelEntry {
+            path: PathBuf::from(format!("/m/{model_id}.gguf")),
+            display_name: model_id.into(),
+            model_id: model_id.into(),
+            drafter_path: None,
+            vision_path: None,
+            is_sharded: false,
+        }
+    }
+
+    #[test]
+    fn arrow_down_live_selects_model_without_enter() {
+        let mut app = test_app();
+        app.models = vec![entry("alpha"), entry("beta")];
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.selected, 1);
+        // Configure should already show the highlighted model, not the
+        // one from before the arrow press.
+        assert_eq!(app.form.model_id, "beta");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.form.model_id, "alpha");
+    }
+
+    #[test]
+    fn delete_profile_removes_and_clamps_cursor() {
+        let had_config = config_path().exists();
+        let mut app = test_app();
+        app.settings.profiles = vec![
+            SavedProfile { name: "one".into(), form: Form::default() },
+            SavedProfile { name: "two".into(), form: Form::default() },
+        ];
+        app.pane = Pane::Profiles;
+        app.profiles_index = 1;
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.settings.profiles.len(), 1);
+        assert_eq!(app.settings.profiles[0].name, "one");
+        assert_eq!(app.profiles_index, 0);
+        // Delete removes the last profile, then on an empty list is a
+        // no-op, not a panic.
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.settings.profiles.len(), 0);
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.settings.profiles.len(), 0);
+        if !had_config {
+            let _ = std::fs::remove_file(config_path());
         }
     }
 }
