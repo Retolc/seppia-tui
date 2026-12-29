@@ -65,8 +65,11 @@ Two built-in Glimmer profiles ship, both machine-independent:
   **no drafter**.
 - **`Glimmer-128K-dflash`** — same plus dflash2. Measured on a free 16 GB
   card: `open_engine` refuses at every context tested (8K, 16K, 32K, 64K,
-  128K) with every KV/spill/batch lever; the drafter's reservation does not
-  fit next to the weights in this engine build. Use it on cards with headroom.
+  128K) with every KV/spill/batch lever and every drafter argument variant
+  (dflash2 with int4/bf16 drafter quant, explicit or auto drafter-path,
+  dspark — which rejects this model outright as "incompatible native
+  weights"); the drafter's reservation does not fit next to the weights in
+  this engine build. Use it on cards with headroom.
 
 Other runtimes (e.g. Strata) reserve VRAM differently and can load the same
 weights with a drafter on 16 GB; that is a runtime property, not a config one.
