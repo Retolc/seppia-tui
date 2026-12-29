@@ -191,6 +191,9 @@ pub fn preview_command(form: &Form, supported: Option<&[String]>) -> String {
 pub struct PlanResult {
     pub feasible: bool,
     pub shortfall_mib: Option<f64>,
+    /// KV formats the *selected model* accepts, when the engine rejects the
+    /// requested one ("unsupported by model (supported: bf16, fp8, ...)").
+    pub model_kv_supported: Option<String>,
     pub raw: String,
 }
 
@@ -202,9 +205,14 @@ pub fn parse_plan_output(text: &str, exit_code: i32) -> PlanResult {
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|s| s.parse::<f64>().ok());
+    let model_kv_supported = text
+        .split_once("unsupported by model (supported: ")
+        .map(|(_, rest)| rest.split(')').next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty());
     PlanResult {
         feasible: feasible || (!infeasible && exit_code == 0 && shortfall_mib.is_none() && text.contains("GPU Memory Plan")),
         shortfall_mib,
+        model_kv_supported,
         raw: text.to_string(),
     }
 }
@@ -216,7 +224,7 @@ pub fn run_plan(exe: &str, form: &Form, supported: Option<&[String]>) -> PlanRes
             raw.push_str(&String::from_utf8_lossy(&out.stderr));
             parse_plan_output(&raw, out.status.code().unwrap_or(-1))
         }
-        Err(e) => PlanResult { feasible: false, shortfall_mib: None, raw: format!("failed to run {exe}: {e}") },
+        Err(e) => PlanResult { feasible: false, shortfall_mib: None, model_kv_supported: None, raw: format!("failed to run {exe}: {e}") },
     }
 }
 
@@ -382,6 +390,19 @@ mod tests {
     #[test]
     fn no_verdict_exit_two_is_infeasible() {
         assert!(!parse_plan_output("boom", 2).feasible);
+    }
+
+    #[test]
+    fn parses_per_model_supported_kv_list() {
+        let raw = "GPU Memory Plan: INFEASIBLE (requested kv format 'fp4' is unsupported by model (supported: bf16, fp8, int8, seal4, seal42, seal3, seal2))\n";
+        let r = parse_plan_output(raw, 1);
+        assert!(!r.feasible);
+        assert_eq!(
+            r.model_kv_supported.as_deref(),
+            Some("bf16, fp8, int8, seal4, seal42, seal3, seal2")
+        );
+        // A plain verdict carries no model-kv hint.
+        assert_eq!(parse_plan_output("GPU Memory Plan: FEASIBLE\n", 0).model_kv_supported, None);
     }
 
     #[test]

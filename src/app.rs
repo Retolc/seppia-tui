@@ -389,11 +389,17 @@ impl App {
                     // with no gate (owner override).
                     self.plan = Some(result.clone());
                     self.dirty = false;
-                    self.status = if result.feasible {
-                        "plan: FEASIBLE".into()
+                    let mut status = if result.feasible {
+                        "plan: FEASIBLE".to_string()
                     } else {
                         format!("plan: INFEASIBLE{}", result.shortfall_mib.map_or(String::new(), |s| format!(" (shortfall {s} MiB)")))
                     };
+                    // KV formats are per-model: show what this model accepts
+                    // so a rejected kv choice explains itself.
+                    if let Some(kv) = &result.model_kv_supported {
+                        status.push_str(&format!(" — model supports kv: {kv}"));
+                    }
+                    self.status = status;
                 }
                 Msg::Health(snapshot) => self.health = snapshot,
                 Msg::Gpu(info) => {

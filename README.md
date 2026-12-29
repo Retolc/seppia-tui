@@ -48,9 +48,13 @@ The app ships with **no default paths**. Point it at your own setup:
 
 The `kv-quant` dropdown lists exactly what the engine accepts:
 `bf16 fp8 int8 k8v4 int4 fp4 tq4 tq3 seal4 seal42 seal3 seal2`.
-`nvfp4` is **not** a KV format in the engine — it exists only for the
-vision tower (`--quant vision=...`). KV parked on NVMe (`--kv-disk auto`)
-lands in `$SEPPIA_KV_DISK_DIR` or `~/.cache/seppia/kv`.
+`nvfp4` is **not** a KV format in the engine — it is a weight/vision
+quant (`--quant vision=...`, dense weight tables). The engine also gates KV
+formats **per model**: e.g. Glimmer accepts `bf16 fp8 int8 seal4 seal42
+seal3 seal2` only. When a dry-run rejects your choice, the status line shows
+`model supports kv: …` with exactly what that checkpoint accepts.
+KV parked on NVMe (`--kv-disk auto`) lands in `$SEPPIA_KV_DISK_DIR` or
+`~/.cache/seppia/kv`.
 
 ## Keys
 
