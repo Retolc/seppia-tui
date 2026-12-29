@@ -129,6 +129,26 @@ fn drafter_dir_gguf(dir: &std::path::Path, base_stem: &str) -> Option<PathBuf> {
     None
 }
 
+/// Collapse entries for the same model (`model_id`, shard suffix stripped)
+/// found in several roots — the same downloaded model usually lives in
+/// more than one place (e.g. `~/.lmstudio/models` and
+/// `~/Documents/<app>/Models`). Prefer the copy with the most companions
+/// (drafter and/or vision), so the best-configured copy wins; ties keep
+/// the first root scanned. Different quant stems stay separate.
+fn dedup_entries(entries: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let mut best: Vec<ModelEntry> = Vec::new();
+    let score = |e: &ModelEntry| (e.drafter_path.is_some() as u8) + (e.vision_path.is_some() as u8);
+    for entry in entries {
+        match best.iter_mut().find(|e| e.model_id == entry.model_id) {
+            Some(existing) if score(&entry) > score(existing) => *existing = entry,
+            Some(_) => {}
+            None => best.push(entry),
+        }
+    }
+    best.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    best
+}
+
 pub fn scan_roots(roots: &[PathBuf]) -> Vec<ModelEntry> {
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -168,8 +188,7 @@ pub fn scan_roots(roots: &[PathBuf]) -> Vec<ModelEntry> {
             }
         }
     }
-    entries.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-    entries
+    dedup_entries(entries)
 }
 
 #[cfg(test)]
@@ -233,6 +252,47 @@ mod tests {
         assert_eq!(f.drafter, "none");
         assert_eq!(f.vision, "off");
         assert_eq!(f.kv_quant, "int8");
+    }
+
+    #[test]
+    fn scan_roots_dedups_same_model_across_roots_keeping_complete_copy() {
+        let base = std::env::temp_dir().join(format!("seppia-tui-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let plain = base.join("plain");
+        let full = base.join("full");
+        fs::create_dir_all(&plain).unwrap();
+        fs::create_dir_all(&full).unwrap();
+        // Same model_id in both roots; plain has vision only, full has both.
+        fs::write(plain.join("model-Q4_K.gguf"), b"").unwrap();
+        fs::write(plain.join("mmproj-model.gguf"), b"").unwrap();
+        fs::write(full.join("model-Q4_K.gguf"), b"").unwrap();
+        fs::write(full.join("dflash-model.gguf"), b"").unwrap();
+        fs::write(full.join("mmproj-model.gguf"), b"").unwrap();
+
+        let found = scan_roots(&[plain.clone(), full.clone()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, full.join("model-Q4_K.gguf"));
+        assert_eq!(found[0].drafter_path, Some(full.join("dflash-model.gguf")));
+        assert_eq!(found[0].vision_path, Some(full.join("mmproj-model.gguf")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_roots_keeps_different_quant_stems_and_shard_pair_as_one() {
+        let base = std::env::temp_dir().join(format!("seppia-tui-shards-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Sharded pair: only the first shard is an entry.
+        fs::write(base.join("model-UD-IQ4_XS-00001-of-00002.gguf"), b"").unwrap();
+        fs::write(base.join("model-UD-IQ4_XS-00002-of-00002.gguf"), b"").unwrap();
+        // A different quant of the same base name is a different model_id.
+        fs::write(base.join("model-Q8_0.gguf"), b"").unwrap();
+
+        let found = scan_roots(&[base.clone()]);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|e| e.is_sharded && e.model_id == "model-UD-IQ4_XS"));
+        assert!(found.iter().any(|e| e.model_id == "model-Q8_0"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
