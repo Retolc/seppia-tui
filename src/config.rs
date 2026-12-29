@@ -57,6 +57,35 @@ pub fn default_settings() -> Settings {
     }
 }
 
+/// Built-in profiles shipped with the app. Machine-independent: no absolute
+/// paths, the model is resolved by id from discovery at load time, so a
+/// profile for a given model exists out of the box on every machine.
+pub fn builtin_profiles() -> Vec<SavedProfile> {
+    vec![SavedProfile {
+        name: "Glimmer-128K-dflash".into(),
+        form: Form {
+            model_path: String::new(),
+            model_id: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S".into(),
+            // 128K context, dflash2 drafter, vision off, KV parked on NVMe
+            // and embedding on host RAM so the weights keep their own VRAM.
+            ctx: "131072".into(),
+            drafter: "dflash2".into(),
+            drafter_path: None,
+            kv_quant: "seal4".into(),
+            vision: "off".into(),
+            vision_path: None,
+            embed_host: "on".into(),
+            kv_grow: true,
+            kv_resident: "off".into(),
+            kv_disk: "auto".into(),
+            kv_host_budget: "auto".into(),
+            moe_host_budget: "off".into(),
+            vram_budget: "auto".into(),
+            ..Default::default()
+        },
+    }]
+}
+
 pub fn load_config(path: &Path) -> Settings {
     let mut settings = std::fs::read_to_string(path)
         .ok()
@@ -67,6 +96,13 @@ pub fn load_config(path: &Path) -> Settings {
     // even with a completely free GPU. Explicit other percents stay.
     if settings.budget_mode == "percent" && settings.budget_percent == 95 && settings.budget_mib == 0 {
         settings.budget_mode = "auto".into();
+    }
+    // Seed built-in profiles once; user edits/deletions of their own copies
+    // persist in config.json, but a missing built-in comes back.
+    for bp in builtin_profiles() {
+        if !settings.profiles.iter().any(|p| p.name == bp.name) {
+            settings.profiles.push(bp);
+        }
     }
     settings
 }
@@ -269,6 +305,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builtin_glimmer_profile_ships_machine_independent() {
+        let p = builtin_profiles().into_iter().find(|p| p.name == "Glimmer-128K-dflash").expect("builtin profile");
+        assert!(p.form.model_path.is_empty(), "no absolute paths in shipped profiles");
+        assert_eq!(p.form.ctx, "131072");
+        assert_eq!(p.form.drafter, "dflash2");
+        assert_eq!(p.form.vision, "off");
+        assert_eq!(p.form.embed_host, "on");
+        assert_eq!(p.form.kv_disk, "auto");
+    }
+
+    #[test]
+    fn load_config_seeds_missing_builtin_profiles() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-seed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"seppia_exe":null,"host":"127.0.0.1","port":8003,"gpu_name":"auto","total_mib":null,"budget_mode":"auto","budget_percent":95,"budget_mib":0,"reserve_mib":0,"guard_free_mib":0,"kv_host_budget":"auto","moe_host_budget":"auto","profile":"auto","prefill_chunk":null,"model_roots":[],"profiles":[]}"#,
+        )
+        .unwrap();
+        let s = load_config(&path);
+        assert!(s.profiles.iter().any(|p| p.name == "Glimmer-128K-dflash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn untouched_percent_95_cap_migrates_to_auto() {
         let dir = std::env::temp_dir().join(format!("seppia-tui-mig-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -326,7 +388,11 @@ mod tests {
         s.port = 9000;
         s.profiles.push(SavedProfile { name: "example".into(), form: Form::default() });
         save_config(&p, &s).unwrap();
-        assert_eq!(load_config(&p), s);
+        // load_config seeds built-in profiles; compare the user's own copy.
+        let mut loaded = load_config(&p);
+        let builtin: Vec<String> = builtin_profiles().iter().map(|b| b.name.clone()).collect();
+        loaded.profiles.retain(|p| !builtin.contains(&p.name));
+        assert_eq!(loaded, s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

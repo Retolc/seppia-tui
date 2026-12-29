@@ -561,13 +561,36 @@ impl App {
     }
 
     pub fn load_profile(&mut self, index: usize) {
-        if let Some(profile) = self.settings.profiles.get(index) {
-            self.form = profile.form.clone();
-            self.dirty = true;
-            self.plan = None;
-            self.pane = Pane::Configure;
-            self.status = format!("loaded profile {}", profile.name);
+        let Some(profile) = self.settings.profiles.get(index).cloned() else { return };
+        let mut form = profile.form.clone();
+        // Built-in profiles carry no absolute path: resolve the model from
+        // discovery by id so the profile works on any machine.
+        if form.model_path.is_empty() {
+            match self.models.iter().find(|m| m.model_id == form.model_id) {
+                Some(entry) => {
+                    let tpl = crate::discovery::template_for(entry);
+                    form.model_path = tpl.model_path;
+                    if form.drafter != "none" {
+                        form.drafter_path = tpl.drafter_path;
+                    }
+                    if form.vision != "off" {
+                        form.vision_path = tpl.vision_path;
+                    }
+                }
+                None => {
+                    self.status = format!(
+                        "profile {} — model {} not found, press r to rescan",
+                        profile.name, profile.form.model_id
+                    );
+                    return;
+                }
+            }
         }
+        self.form = form;
+        self.dirty = true;
+        self.plan = None;
+        self.pane = Pane::Configure;
+        self.status = format!("loaded profile {}", profile.name);
     }
 
     pub fn delete_profile(&mut self, index: usize) {
@@ -1017,6 +1040,36 @@ mod tests {
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.selected, 0);
         assert_eq!(app.form.model_id, "alpha");
+    }
+
+    #[test]
+    fn builtin_profile_resolves_model_path_from_discovery() {
+        let mut app = test_app();
+        app.settings.profiles = crate::config::builtin_profiles();
+        app.models = vec![ModelEntry {
+            path: PathBuf::from("/m/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"),
+            display_name: "Muse-Glimmer-1.5-30B".into(),
+            model_id: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S".into(),
+            drafter_path: Some(PathBuf::from("/m/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf")),
+            vision_path: None,
+            is_sharded: false,
+        }];
+        app.load_profile(0);
+        assert_eq!(app.form.model_path, "/m/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf");
+        assert_eq!(app.form.drafter_path.as_deref(), Some("/m/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"));
+        assert_eq!(app.form.ctx, "131072");
+        assert_eq!(app.form.vision, "off");
+        assert_eq!(app.form.embed_host, "on");
+        assert_eq!(app.status, "loaded profile Glimmer-128K-dflash");
+    }
+
+    #[test]
+    fn builtin_profile_without_model_says_not_found() {
+        let mut app = test_app();
+        app.settings.profiles = crate::config::builtin_profiles();
+        app.models = Vec::new();
+        app.load_profile(0);
+        assert!(app.status.contains("not found"), "status was: {}", app.status);
     }
 
     #[test]
