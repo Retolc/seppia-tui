@@ -223,8 +223,18 @@ pub struct PlanResult {
 }
 
 pub fn parse_plan_output(text: &str, exit_code: i32) -> PlanResult {
-    let infeasible = text.contains("INFEASIBLE");
-    let feasible = text.contains("GPU Memory Plan: FEASIBLE") && !infeasible;
+    // Only a verdict line determines feasibility. In particular, unrelated
+    // warning text containing INFEASIBLE must not veto a valid FEASIBLE line.
+    let infeasible = text.lines().any(|line| {
+        let verdict = line.trim();
+        verdict == "GPU Memory Plan: INFEASIBLE"
+            || verdict.strip_prefix("GPU Memory Plan: INFEASIBLE").map_or(false, |rest| {
+                rest.starts_with(' ') || rest.starts_with('\t')
+            })
+    });
+    let feasible = exit_code == 0
+        && text.lines().any(|line| line.trim() == "GPU Memory Plan: FEASIBLE")
+        && !infeasible;
     let shortfall_mib = text
         .split("shortfall=")
         .nth(1)
@@ -235,7 +245,7 @@ pub fn parse_plan_output(text: &str, exit_code: i32) -> PlanResult {
         .map(|(_, rest)| rest.split(')').next().unwrap_or("").trim().to_string())
         .filter(|s| !s.is_empty());
     PlanResult {
-        feasible: feasible || (!infeasible && exit_code == 0 && shortfall_mib.is_none() && text.contains("GPU Memory Plan")),
+        feasible,
         shortfall_mib,
         model_kv_supported,
         raw: text.to_string(),
@@ -251,6 +261,15 @@ pub fn run_plan(exe: &str, form: &Form, supported: Option<&[String]>) -> PlanRes
         }
         Err(e) => PlanResult { feasible: false, shortfall_mib: None, model_kv_supported: None, raw: format!("failed to run {exe}: {e}") },
     }
+}
+
+/// Probe engine-reported per-model facts: `seppia doctor <model> --json`.
+/// Exit status is ignored — a healthy `model` section in stdout is the
+/// truth. Any failure (spawn error, no parsable report) is `None`:
+/// "unknown", never "unsupported".
+pub fn probe_model_facts(exe: &str, model_path: &str) -> Option<crate::capabilities::ModelFacts> {
+    let out = Command::new(exe).args(["doctor", model_path, "--json"]).output().ok()?;
+    crate::capabilities::parse_doctor_model_json(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub struct RunningChild {
@@ -519,6 +538,27 @@ mod tests {
     }
 
     #[test]
+    fn feasible_verdict_requires_zero_exit() {
+        assert!(!parse_plan_output("GPU Memory Plan: FEASIBLE\n", 2).feasible);
+    }
+
+    #[test]
+    fn unknown_plan_output_is_not_feasible() {
+        assert!(!parse_plan_output("GPU Memory Plan: unknown\n", 0).feasible);
+    }
+
+    #[test]
+    fn verdict_must_be_a_complete_output_line() {
+        assert!(!parse_plan_output("warning: GPU Memory Plan: FEASIBLE\n", 0).feasible);
+    }
+
+    #[test]
+    fn unrelated_infeasible_text_does_not_override_feasible_verdict() {
+        let raw = "warning: INFEASIBLE\nGPU Memory Plan: FEASIBLE\n";
+        assert!(parse_plan_output(raw, 0).feasible);
+    }
+
+    #[test]
     fn parses_per_model_supported_kv_list() {
         let raw = "GPU Memory Plan: INFEASIBLE (requested kv format 'fp4' is unsupported by model (supported: bf16, fp8, int8, seal4, seal42, seal3, seal2))\n";
         let r = parse_plan_output(raw, 1);
@@ -537,6 +577,13 @@ mod tests {
         assert!(flags.contains(&"--ctx".to_string()));
         assert!(flags.contains(&"--drafter".to_string()));
         assert!(!flags.contains(&"--help".to_string()));
+    }
+
+    #[test]
+    fn capability_probe_failure_is_unknown_not_unsupported() {
+        // A spawn error must surface as None ("unknown"), so callers never
+        // treat a failed probe as proof the model lacks a capability.
+        assert!(probe_model_facts("definitely-not-a-seppia-binary", "/m/model.gguf").is_none());
     }
 
     #[test]

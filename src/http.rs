@@ -20,14 +20,23 @@ pub fn parse_http_body(raw: &str) -> Option<String> {
     Some(raw[idx..].to_string())
 }
 
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
 fn get_text(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
-    let mut stream = TcpStream::connect((host, port)).ok()?;
+    let mut stream = (host, port)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|addr| TcpStream::connect_timeout(&addr, timeout).ok())?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     let request = format!("GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).ok()?;
+    let mut limited = stream.take(MAX_RESPONSE_BYTES as u64 + 1);
+    limited.read_to_string(&mut raw).ok()?;
+    if raw.len() > MAX_RESPONSE_BYTES {
+        return None;
+    }
     parse_http_body(&raw)
 }
 
@@ -82,6 +91,26 @@ mod tests {
         assert_eq!(s.kv_format.as_deref(), Some("seal2"));
         assert_eq!(s.drafter_kind.as_deref(), Some("dflash2"));
         assert_eq!(s.running, Some(1));
+    }
+
+    #[test]
+    fn rejects_oversized_http_response() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request).unwrap();
+            let body = format!("{{\"data\":\"{}\"}}", "x".repeat(128 * 1024));
+            let response = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(), body
+            );
+            std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+        });
+        let result = get_json("127.0.0.1", port, "/health", Duration::from_millis(500));
+        server.join().unwrap();
+        assert!(result.is_none(), "oversized response was accepted");
     }
 
     #[test]

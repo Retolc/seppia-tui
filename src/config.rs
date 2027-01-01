@@ -143,6 +143,15 @@ pub fn load_config(path: &Path) -> Settings {
 }
 
 pub fn save_config(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if path.exists() {
+        let existing = std::fs::read_to_string(path)?;
+        serde_json::from_str::<Settings>(&existing).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("refusing to overwrite invalid config {}: {e}", path.display()),
+            )
+        })?;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -164,9 +173,9 @@ pub fn resolve_exe(settings: &Settings) -> String {
     // (cwd / ancestors / sibling folders, e.g. a sibling `seppia/bin/`),
     // then bare name.
     if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(std::path::MAIN_SEPARATOR) {
+        for dir in std::env::split_paths(&path) {
             for name in ["seppia.exe", "seppia"] {
-                let candidate = PathBuf::from(dir).join(name);
+                let candidate = dir.join(name);
                 if candidate.is_file() {
                     return candidate.to_string_lossy().into_owned();
                 }
@@ -249,9 +258,9 @@ pub fn exe_file_path(exe: &str) -> Option<PathBuf> {
         return Some(p);
     }
     if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(std::path::MAIN_SEPARATOR) {
+        for dir in std::env::split_paths(&path) {
             for name in ["seppia.exe", "seppia"] {
-                let candidate = PathBuf::from(dir).join(name);
+                let candidate = dir.join(name);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
@@ -444,6 +453,20 @@ mod tests {
     }
 
     #[test]
+    fn save_config_refuses_to_overwrite_invalid_existing_file() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-invalid-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let invalid = "{not json";
+        std::fs::write(&p, invalid).unwrap();
+        let result = save_config(&p, &default_settings());
+        assert!(result.is_err(), "invalid config was overwritten");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), invalid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn round_trip_preserves_settings() {
         let dir = std::env::temp_dir().join(format!("seppia-tui-cfg-rt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -542,5 +565,27 @@ mod tests {
         let mut s = default_settings();
         s.seppia_exe = Some("custom/seppia.exe".into());
         assert_eq!(resolve_exe(&s), "custom/seppia.exe");
+    }
+
+    #[test]
+    fn path_discovery_uses_platform_path_separator() {
+        let dir = std::env::temp_dir().join(format!("seppia-tui-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let empty = dir.join("empty");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(if cfg!(windows) { "seppia.exe" } else { "seppia" });
+        std::fs::write(&exe, "").unwrap();
+        let path = std::env::join_paths([empty.as_path(), bin.as_path()]).unwrap();
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", path);
+        let found = exe_file_path("seppia");
+        match old_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+        assert_eq!(found, Some(exe));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,7 +6,7 @@ use crossterm::{execute, terminal::{EnterAlternateScreen, LeaveAlternateScreen}}
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use seppia_tui::app::App;
-use seppia_tui::config::{config_path, load_config, resolve_exe, save_config};
+use seppia_tui::config::{config_path, load_config, resolve_exe};
 use seppia_tui::launch::{parse_supported_flags, KNOWN_GOOD_FLAGS};
 use seppia_tui::ui;
 use std::io::{self, Stdout};
@@ -75,10 +75,13 @@ fn main() -> io::Result<()> {
 
     // Always restore the terminal, even on error (plan §10 step 6).
     app.do_stop();
-    let _ = save_config(&config_path(), &app.settings);
+    let save_result = app.save_settings();
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+    if result.is_ok() {
+        save_result?;
+    }
     result
 }
 
