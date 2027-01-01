@@ -10,7 +10,7 @@ use crate::keys::Pane;
 use crate::launch::{run_plan, spawn_serve, stop_child, PlanResult, RunningChild};
 use crate::launch::Form;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -230,15 +230,6 @@ pub struct Dropdown {
     pub selected: usize,
 }
 
-/// A gated launch waiting on its preflight: `l` spawns only when the plan
-/// for exactly this form comes back feasible. `!` bypasses the gate.
-/// The generation tracks the latest preflight (`do_dry_run` keeps it in
-/// sync); any form edit voids it via `invalidate_plan`.
-#[derive(Clone, Debug)]
-pub struct PendingLaunch {
-    pub generation: u64,
-}
-
 pub struct SettingsEdit {
     pub field: SettingsField,
     pub buffer: String,
@@ -258,8 +249,6 @@ pub struct App {
     pub plan: Option<PlanResult>,
     pub plan_generation: u64,
     pub active_plan_generation: Option<u64>,
-    /// Gated launch waiting on its preflight (`l`); `!` bypasses it.
-    pub pending_launch: Option<PendingLaunch>,
     pub dirty: bool,
     pub health: HealthSnapshot,
     pub gpu: Option<GpuInfo>,
@@ -277,6 +266,9 @@ pub struct App {
     /// Capability facts cached per model path. Valid only while `exe` is
     /// unchanged — cleared on rescan and engine change.
     pub cap_cache: HashMap<PathBuf, ModelFacts>,
+    /// Model paths whose engine probes have completed (success or honest
+    /// failure): they are not re-probed on every selection.
+    pub cap_probed: HashSet<PathBuf>,
     /// Capability probe currently in flight for this (exe, model path).
     pub cap_pending: Option<(String, PathBuf)>,
     /// Injectable for tests; defaults to the real engine probe.
@@ -368,8 +360,8 @@ impl App {
             log_tx,
             msg_tx,
             quit: false,
-            pending_launch: None,
             cap_cache: HashMap::new(),
+            cap_probed: HashSet::new(),
             cap_pending: None,
             cap_probe: probe_model_facts,
         };
@@ -427,82 +419,30 @@ impl App {
             .collect()
     }
 
-    /// Smart Start summary: the small set of facts a user needs before
-    /// launching, with honest unknowns for anything the engine has not
-    /// reported. Pure formatting — ui.rs just renders the lines.
-    pub fn smart_summary_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if self.models.is_empty() {
-            lines.push("no models found — press r to rescan".to_string());
-            return lines;
-        }
-        let name = self.models.get(self.selected).map(|m| m.display_name.as_str()).unwrap_or("?");
-        lines.push(format!("model:     {name}"));
-        lines.push(format!("context:   {}", self.form.ctx));
-        let drafter = if self.form.drafter == "none" {
-            "none".to_string()
-        } else {
-            let mut s = self.form.drafter.clone();
-            if let Some(p) = &self.form.drafter_path {
-                s.push_str(&format!(" ({p})"));
-            }
-            s
-        };
-        lines.push(format!("drafter:   {drafter}"));
-        lines.push(format!("kv:        {}", self.form.kv_quant));
-        let vision = if self.form.vision == "off" { "off".to_string() } else { self.form.vision.clone() };
-        lines.push(format!("vision:    {vision}"));
-        // Capability line: engine-reported facts only; unknown stays unknown.
-        let facts = self.caps_for(&self.form.model_path);
-        let family = facts
-            .and_then(|f| f.architecture.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        let dflash2 = match facts {
-            Some(f) if f.dflash2.is_some() => "discovered",
-            Some(_) => "not found",
-            None => "unknown",
-        };
-        let sidecar = match facts {
-            Some(f) if f.mmproj.is_some() => "found",
-            Some(_) => "none",
-            None => "unknown",
-        };
-        let mtp = match facts.map(|f| f.mtp).unwrap_or_default() {
-            crate::capabilities::Support::Yes => "yes",
-            crate::capabilities::Support::No => "no",
-            crate::capabilities::Support::Unknown => "unknown",
-        };
-        let kv = match facts.and_then(|f| f.kv_formats.as_ref()) {
-            Some(list) => list.join(","),
-            None => "unknown".to_string(),
-        };
-        lines.push(format!(
-            "caps:      family={family} dflash2={dflash2} vision-sidecar={sidecar} mtp={mtp} kv={kv}"
-        ));
-        // Preflight/launch state.
-        let plan = match &self.plan {
-            Some(p) if p.feasible => "FEASIBLE".to_string(),
-            Some(p) => format!(
-                "INFEASIBLE{}",
-                p.shortfall_mib.map_or(String::new(), |s| format!(" (shortfall {s} MiB)"))
-            ),
-            None => "not run yet".to_string(),
-        };
-        let pending = if self.pending_launch.is_some() { " — running…" } else { "" };
-        lines.push(format!("preflight: {plan}{pending}"));
-        lines
-    }
-
-    /// Kick a background `doctor <model> --json` probe for the selected
-    /// model when it is not cached yet. A bare-name exe fallback is not a
-    /// concrete binary: probing it would just burn time, so skip it.
+    /// Make the selected model's Configure choices reflect what it can
+    /// actually use. The GGUF header is read instantly (the context cap
+    /// applies without waiting); engine probes (doctor, KV elicitation,
+    /// drafter verdicts) run in the background once per exe+model and are
+    /// cached. A bare-name exe fallback is not a concrete binary: engine
+    /// subprocesses for it would just burn time, so they are skipped.
     fn maybe_probe_caps(&mut self) {
         let Some(entry) = self.models.get(self.selected) else { return };
         let model_path = entry.path.clone();
-        if !exe_file_path(&self.exe).map_or(false, |p| p.is_file()) {
+        // Instant seed: the model's own declared context limit.
+        if !self.cap_cache.contains_key(&model_path) {
+            let mut seed = ModelFacts::default();
+            if let Some(info) = crate::capabilities::read_gguf_info(&model_path) {
+                seed.architecture = info.architecture;
+                seed.context_limit = info.context_length;
+            }
+            if !seed.is_empty() {
+                self.cap_cache.insert(model_path.clone(), seed);
+            }
+        }
+        if self.cap_probed.contains(&model_path) {
             return;
         }
-        if self.cap_cache.contains_key(&model_path) {
+        if !exe_file_path(&self.exe).map_or(false, |p| p.is_file()) {
             return;
         }
         if self.cap_pending.as_ref().map_or(false, |(exe, path)| *exe == self.exe && *path == model_path) {
@@ -512,10 +452,51 @@ impl App {
         let exe = self.exe.clone();
         let tx = self.msg_tx.clone();
         let probe_path = model_path.clone();
-        let probe = self.cap_probe;
+        let probe_doctor = self.cap_probe;
         std::thread::spawn(move || {
-            let facts = probe(&exe, &probe_path.to_string_lossy());
-            let _ = tx.send(Msg::Capabilities { exe, model_path: probe_path, facts });
+            let path_str = probe_path.to_string_lossy().into_owned();
+            let mut facts = ModelFacts::default();
+            // GGUF header (instant): carry the full picture in the message
+            // even if the UI-thread seed raced.
+            if let Some(info) = crate::capabilities::read_gguf_info(std::path::Path::new(&path_str)) {
+                facts.architecture = info.architecture;
+                facts.context_limit = info.context_length;
+            }
+            // Doctor: family + discovered companions (drafter/vision).
+            if let Some(doc) = probe_doctor(&exe, &path_str) {
+                if facts.architecture.is_none() {
+                    facts.architecture = doc.architecture;
+                }
+                facts.dflash2 = doc.dflash2;
+                facts.mmproj = doc.mmproj;
+            }
+            // KV elicitation: a niche-format rejection names every format
+            // the model supports; acceptance leaves it unknown.
+            facts.kv_formats = crate::launch::probe_model_kv_formats(&exe, &path_str);
+            // Drafter backend verdicts, in parallel: validation-only probes
+            // fail fast; an available backend pays one headers-only plan.
+            std::thread::scope(|s| {
+                let exe_ref = &exe;
+                let path_ref = &path_str;
+                let handles: Vec<_> = ["dspark", "mtp", "suffix", "hybrid"]
+                    .into_iter()
+                    .map(|backend| {
+                        s.spawn(move || (backend, crate::launch::probe_drafter_backend(exe_ref, path_ref, backend)))
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok((backend, verdict)) = handle.join() {
+                        match (backend, verdict) {
+                            ("dspark", Some(v)) => facts.dspark = v,
+                            ("mtp", Some(v)) => facts.mtp = v,
+                            ("suffix", Some(v)) => facts.suffix = v,
+                            ("hybrid", Some(v)) => facts.hybrid = v,
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            let _ = tx.send(Msg::Capabilities { exe, model_path: probe_path, facts: Some(facts) });
         });
         // Progress in the status area — but never clobber a real error,
         // and not an in-flight preflight/dry-run either.
@@ -528,15 +509,14 @@ impl App {
         self.plan_generation = self.plan_generation.wrapping_add(1);
         self.active_plan_generation = None;
         self.plan = None;
-        // A form change voids any gated launch waiting on a preflight.
-        self.pending_launch = None;
         self.dirty = true;
     }
 
     pub fn rescan(&mut self) {
         // Capability facts are engine+roots specific: a rescan can change
-        // both, so drop the cache and any in-flight probe with it.
+        // both, so drop the cache, the probe record, and any in-flight probe.
         self.cap_cache.clear();
+        self.cap_probed.clear();
         self.cap_pending = None;
         // Explicit model-roots win; otherwise fall back to the engine's
         // own `models/` folder derived from the resolved exe location.
@@ -606,11 +586,6 @@ impl App {
                         || exe != self.exe
                     {
                         self.push_log("stale dry-run result ignored".into());
-                        // A pending launch belonging to this superseded
-                        // generation must not fire later.
-                        if self.pending_launch.as_ref().is_some_and(|p| p.generation == generation) {
-                            self.pending_launch = None;
-                        }
                         continue;
                     }
                     // Apply the same GPU snapshot used to build the request
@@ -623,8 +598,8 @@ impl App {
                         self.push_log("stale dry-run result ignored".into());
                         continue;
                     }
-                    // Dry-run only reports; `l` gates the launch behind a
-                    // feasible preflight for this exact form, `!` overrides.
+                    // Dry-run only reports; `l` / `!` launch immediately
+                    // with no gate (owner override).
                     self.plan = Some(result.clone());
                     self.active_plan_generation = None;
                     self.dirty = false;
@@ -652,30 +627,6 @@ impl App {
                         self.push_log(status);
                     } else {
                         self.status = status;
-                    }
-                    // Gated launch: this plan is the preflight an `l` press
-                    // was waiting for. Feasible → launch; infeasible → stop
-                    // with the reason. Form edits void the gate earlier, via
-                    // `invalidate_plan`.
-                    if let Some(pending) = self.pending_launch.take() {
-                        if pending.generation != generation {
-                            self.push_log("pending launch cancelled — superseded by a newer preflight".into());
-                        } else if result.feasible {
-                            self.spawn_serve_now();
-                        } else {
-                            let mut reason = String::from("preflight: INFEASIBLE");
-                            if let Some(s) = result.shortfall_mib {
-                                reason.push_str(&format!(" (shortfall {s} MiB)"));
-                            }
-                            if let Some(kv) = &result.model_kv_supported {
-                                reason.push_str(&format!(" — model supports kv: {kv}"));
-                            }
-                            self.status = format!("{reason} — not launching; ! overrides");
-                            self.push_log(format!(
-                                "preflight refused launch — command was: {}",
-                                crate::launch::preview_command(&self.form, self.supported_ref())
-                            ));
-                        }
                     }
                 }
                 Msg::Health { generation, snapshot } => {
@@ -733,19 +684,20 @@ impl App {
                     }
                     let is_current = PathBuf::from(&self.form.model_path) == model_path;
                     let quiet = is_error_status(&self.status) || self.active_plan_generation.is_some();
-                    match facts {
-                        Some(facts) => {
-                            self.cap_cache.insert(model_path, facts);
-                            if is_current && !quiet {
-                                self.status = "capabilities probed".into();
-                            }
+                    let facts = facts.unwrap_or_default();
+                    if facts.is_empty() {
+                        // Nothing learned: honest unknown, options stay
+                        // unfiltered. Mark probed so a broken engine is not
+                        // re-probed on every selection.
+                        self.cap_probed.insert(model_path);
+                        if is_current && !quiet {
+                            self.status = "capability probe failed — options unfiltered".into();
                         }
-                        None => {
-                            // A failed probe is unknown, not unsupported:
-                            // never cache it, say so honestly.
-                            if is_current && !quiet {
-                                self.status = "capability probe failed — options unfiltered".into();
-                            }
+                    } else {
+                        self.cap_probed.insert(model_path.clone());
+                        self.cap_cache.entry(model_path.clone()).or_default().merge(facts);
+                        if is_current && !quiet {
+                            self.status = "capabilities probed".into();
                         }
                     }
                 }
@@ -757,10 +709,6 @@ impl App {
         self.plan_generation = self.plan_generation.wrapping_add(1);
         let generation = self.plan_generation;
         self.active_plan_generation = Some(generation);
-        // A gated launch follows the latest preflight, whoever triggered it.
-        if let Some(pending) = &mut self.pending_launch {
-            pending.generation = generation;
-        }
         self.plan = None;
         self.dirty = true;
         let exe = self.exe.clone();
@@ -859,10 +807,14 @@ impl App {
         }));
     }
 
-    /// Spawn the engine now. Rollback semantics: a failed spawn restores
-    /// the form, GPU snapshot, and dirty flag it found, so a launch error
-    /// never leaves GPU-derived mutations or a lost dirty state behind.
-    fn spawn_serve_now(&mut self) {
+    pub fn do_launch(&mut self, _override_plan: bool) {
+        // No safeguards (owner override): launch immediately, no dry-run
+        // gate, no GPU/port/other-process checks. `d` remains a manual
+        // dry-run only.
+        if self.running.is_some() {
+            self.status = "already running".into();
+            return;
+        }
         // A launch supersedes any dry-run, including one whose form has not
         // changed yet. Invalidate before the launch probe can mutate state.
         let was_dirty = self.dirty;
@@ -896,36 +848,6 @@ impl App {
                 self.status = format!("launch failed: {e}");
                 self.dirty = was_dirty;
             }
-        }
-    }
-
-    pub fn do_launch(&mut self, force: bool) {
-        if self.running.is_some() {
-            self.status = "already running".into();
-            return;
-        }
-        if force {
-            // `!`: the explicit immediate-launch override — no gate.
-            self.spawn_serve_now();
-            return;
-        }
-        // `l`: launch only after a preflight proves this exact form
-        // feasible. A feasible plan that already covers the current form
-        // (`!dirty`) skips the second preflight; anything else runs exactly
-        // one preflight first, then launches on the result.
-        let covered = self.plan.as_ref().map_or(false, |plan| plan.feasible) && !self.dirty;
-        if covered {
-            self.spawn_serve_now();
-            return;
-        }
-        if self.active_plan_generation.is_none() {
-            self.do_dry_run();
-        }
-        self.pending_launch = Some(PendingLaunch {
-            generation: self.plan_generation,
-        });
-        if !is_error_status(&self.status) {
-            self.status = "preflight running…".into();
         }
     }
 
@@ -1050,10 +972,11 @@ impl App {
             }
             return Some(opts);
         }
-        // Model-aware choices: only a positive capability negative narrows a
-        // backend/KV list; unknown keeps the engine's full set offered.
+        // Model-aware choices: only real engine/model signals narrow a list;
+        // unknown keeps the engine's full set offered.
         let facts = self.caps_for(&self.form.model_path);
         match field {
+            Field::Ctx => Some(crate::capabilities::ctx_options(facts)),
             Field::Drafter => Some(crate::capabilities::drafter_options(facts)),
             Field::KvQuant => Some(crate::capabilities::kv_options(facts)),
             _ => field_options(field),
@@ -1214,9 +1137,9 @@ impl App {
     }
 
     fn move_pane(&mut self, delta: i32) {
-        let panes = [Pane::Models, Pane::Smart, Pane::Configure, Pane::Preview, Pane::Settings, Pane::Profiles];
+        let panes = [Pane::Models, Pane::Configure, Pane::Preview, Pane::Settings, Pane::Profiles];
         let idx = panes.iter().position(|p| *p == self.pane).unwrap_or(0);
-        self.pane = panes[((idx as i32 + delta).rem_euclid(6)) as usize];
+        self.pane = panes[((idx as i32 + delta).rem_euclid(5)) as usize];
     }
 
     /// Returns true when the app should quit.
@@ -1346,7 +1269,7 @@ impl App {
                     Pane::Profiles => {
                         self.profiles_index = (self.profiles_index + 1).min(self.settings.profiles.len().saturating_sub(1));
                     }
-                    Pane::Preview | Pane::Smart => {}
+                    Pane::Preview => {}
                 }
                 false
             }
@@ -1367,14 +1290,13 @@ impl App {
                     Pane::Profiles => {
                         self.profiles_index = self.profiles_index.saturating_sub(1);
                     }
-                    Pane::Preview | Pane::Smart => {}
+                    Pane::Preview => {}
                 }
                 false
             }
             KeyCode::Enter => {
                 match self.pane {
                     Pane::Models => self.select_model(self.selected),
-                    Pane::Smart => {}
                     Pane::Configure => self.activate_field(),
                     Pane::Settings => self.settings_cycle(),
                     Pane::Profiles => self.load_profile(self.profiles_index),
@@ -1472,8 +1394,8 @@ mod tests {
             log_tx,
             msg_tx,
             quit: false,
-            pending_launch: None,
             cap_cache: HashMap::new(),
+            cap_probed: HashSet::new(),
             cap_pending: None,
             cap_probe: |_, _| None,
         }
@@ -1894,7 +1816,7 @@ mod tests {
             result,
             gpu: None,
         });
-        app.do_launch(true);
+        app.do_launch(false);
         app.drain_msgs();
         let status = app.status.clone();
         assert!(app.plan.is_none(), "launch left an older dry-run result applicable");
@@ -1923,7 +1845,7 @@ mod tests {
         app.settings.budget_percent = 50;
         app.profile_active = false;
         app.dirty = true;
-        app.do_launch(true);
+        app.do_launch(false);
         let budget = app.form.vram_budget.clone();
         let dirty = app.dirty;
         let gpu_total = app.gpu.as_ref().map(|gpu| gpu.total_mib);
@@ -1942,186 +1864,6 @@ mod tests {
         app.dirty = false;
         app.do_launch(true);
         assert!(!app.dirty, "failed launch marked a clean form dirty");
-    }
-
-    #[test]
-    fn gated_launch_does_not_launch_after_infeasible_preflight() {
-        let mut app = test_app();
-        app.exe = "definitely-not-a-seppia-binary".into();
-        app.form = Form::default();
-        app.dirty = true;
-        app.do_launch(false);
-        assert!(app.pending_launch.is_some(), "gated launch did not schedule its preflight");
-        // The bogus exe fails the plan; the gate must refuse to launch.
-        let mut saw_plan = false;
-        for _ in 0..50 {
-            app.drain_msgs();
-            if app.plan.is_some() {
-                saw_plan = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(saw_plan, "preflight never finished");
-        assert!(app.running.is_none(), "infeasible preflight still launched");
-        assert!(app.pending_launch.is_none(), "pending launch survived an infeasible result");
-        assert!(app.status.contains("not launching"), "status was: {}", app.status);
-    }
-
-    #[test]
-    fn gated_launch_spawns_when_feasible_plan_covers_form() {
-        let mut app = test_app();
-        app.exe = "definitely-not-a-seppia-binary".into();
-        app.form = Form::default();
-        app.plan_generation = 7;
-        app.active_plan_generation = Some(7);
-        app.dirty = false;
-        let result = PlanResult {
-            feasible: true,
-            shortfall_mib: None,
-            model_kv_supported: None,
-            raw: "GPU Memory Plan: FEASIBLE".into(),
-        };
-        let _ = app.msg_tx.send(Msg::Plan {
-            generation: 7,
-            exe: "definitely-not-a-seppia-binary".into(),
-            form: Form::default(),
-            result,
-            gpu: None,
-        });
-        app.drain_msgs();
-        assert!(app.plan.as_ref().map_or(false, |p| p.feasible));
-        // A feasible plan that already covers the current form launches
-        // without a second preflight.
-        app.do_launch(false);
-        let status = app.status.clone();
-        assert!(status.contains("launch failed"), "covered form did not attempt launch: {status}");
-        assert!(app.running.is_none());
-    }
-
-    #[test]
-    fn bang_launch_overrides_infeasible_gate() {
-        let mut app = test_app();
-        app.exe = "definitely-not-a-seppia-binary".into();
-        app.form = Form::default();
-        app.dirty = true;
-        // `!` skips the gate entirely: the spawn is attempted at once.
-        app.do_launch(true);
-        let status = app.status.clone();
-        assert!(status.contains("launch failed"), "override launch did not attempt spawn: {status}");
-        assert!(app.pending_launch.is_none());
-    }
-
-    #[test]
-    fn form_edit_cancels_pending_launch() {
-        let mut app = test_app();
-        app.exe = "definitely-not-a-seppia-binary".into();
-        app.form = Form::default();
-        app.dirty = true;
-        app.do_launch(false);
-        assert!(app.pending_launch.is_some());
-        // Editing the form voids the gate: the preflight no longer proves
-        // the edited form feasible.
-        app.form.kv_quant = "int8".into();
-        app.invalidate_plan();
-        assert!(app.pending_launch.is_none(), "form edit left a pending launch armed");
-    }
-
-    #[test]
-    fn gated_launch_follows_a_newer_preflight() {
-        let mut app = test_app();
-        app.exe = "definitely-not-a-seppia-binary".into();
-        app.form = Form::default();
-        app.dirty = true;
-        app.do_launch(false);
-        let first = app.pending_launch.as_ref().unwrap().generation;
-        // A manual dry-run supersedes the preflight; the gate follows it
-        // instead of being orphaned on the stale generation.
-        app.do_dry_run();
-        let second = app.pending_launch.as_ref().unwrap().generation;
-        assert!(second > first, "pending launch did not follow the newer preflight");
-    }
-
-    #[test]
-    fn smart_summary_shows_honest_unknowns_without_facts() {
-        let mut app = test_app();
-        app.models = vec![entry("alpha")];
-        app.select_model(0);
-        let joined = app.smart_summary_lines().join("\n");
-        assert!(joined.contains("alpha"), "model name missing:\n{joined}");
-        assert!(joined.contains("family=unknown"), "capability unknowns were claimed:\n{joined}");
-        assert!(joined.contains("mtp=unknown"), "mtp unknown was claimed:\n{joined}");
-        assert!(joined.contains("kv=unknown"), "kv unknown was claimed:\n{joined}");
-        assert!(joined.contains("preflight: not run yet"), "preflight state missing:\n{joined}");
-    }
-
-    #[test]
-    fn smart_summary_shows_engine_facts_when_probed() {
-        let mut app = test_app();
-        app.models = vec![entry("alpha")];
-        app.select_model(0);
-        let facts = ModelFacts {
-            architecture: Some("qwen4".into()),
-            dflash2: Some(PathBuf::from("C:\\m\\DFlash2")),
-            mmproj: None,
-            kv_formats: None,
-            mtp: crate::capabilities::Support::No,
-        };
-        app.cap_cache.insert(PathBuf::from("/m/alpha.gguf"), facts);
-        let joined = app.smart_summary_lines().join("\n");
-        assert!(joined.contains("family=qwen4"), "family missing:\n{joined}");
-        assert!(joined.contains("dflash2=discovered"), "dflash2 discovery missing:\n{joined}");
-        assert!(joined.contains("mtp=no"), "positive mtp negative missing:\n{joined}");
-        assert!(joined.contains("vision-sidecar=none"), "sidecar absence missing:\n{joined}");
-    }
-
-    #[test]
-    fn smart_summary_lists_cached_kv_formats() {
-        let mut app = test_app();
-        app.models = vec![entry("alpha")];
-        app.select_model(0);
-        let facts = ModelFacts {
-            kv_formats: Some(vec!["bf16".into(), "int8".into()]),
-            ..Default::default()
-        };
-        app.cap_cache.insert(PathBuf::from("/m/alpha.gguf"), facts);
-        let joined = app.smart_summary_lines().join("\n");
-        assert!(joined.contains("kv=bf16,int8"), "cached kv formats missing:\n{joined}");
-    }
-
-    #[test]
-    fn smart_summary_without_models_says_rescan() {
-        let app = test_app();
-        let joined = app.smart_summary_lines().join("\n");
-        assert!(joined.contains("no models"), "empty-model guidance missing:\n{joined}");
-    }
-
-    #[test]
-    fn superseded_pending_launch_does_not_fire_on_stale_plan() {
-        let mut app = test_app();
-        app.exe = "engine".into();
-        app.form = Form::default();
-        // `l` scheduled a preflight for gen 7; a newer `d` superseded it.
-        app.plan_generation = 8;
-        app.active_plan_generation = Some(8);
-        app.pending_launch = Some(PendingLaunch { generation: 7 });
-        let result = PlanResult {
-            feasible: true,
-            shortfall_mib: None,
-            model_kv_supported: None,
-            raw: "GPU Memory Plan: FEASIBLE".into(),
-        };
-        let _ = app.msg_tx.send(Msg::Plan {
-            generation: 7,
-            exe: "engine".into(),
-            form: Form::default(),
-            result,
-            gpu: None,
-        });
-        app.drain_msgs();
-        assert!(app.pending_launch.is_none(), "stale plan left the pending launch armed");
-        assert!(app.running.is_none(), "stale plan triggered a launch");
-        assert!(app.plan.is_none(), "stale plan was applied");
     }
 
     #[test]
@@ -2300,6 +2042,51 @@ mod tests {
     }
 
     #[test]
+    fn ctx_dropdown_caps_at_the_models_declared_limit() {
+        let mut app = test_app();
+        app.form.model_path = "/m/alpha.gguf".into();
+        app.cap_cache.insert(
+            PathBuf::from("/m/alpha.gguf"),
+            ModelFacts { context_limit: Some(32768), ..Default::default() },
+        );
+        let opts = app.dropdown_options(Field::Ctx).unwrap();
+        assert_eq!(
+            opts,
+            ["auto", "4096", "8192", "16384", "32768"].into_iter().map(String::from).collect::<Vec<String>>()
+        );
+        // Without a known limit the full engine list stays offered.
+        let other = test_app();
+        assert_eq!(other.dropdown_options(Field::Ctx).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn drafter_dropdown_offers_only_backends_the_model_can_use() {
+        let mut app = test_app();
+        app.form.model_path = "/m/alpha.gguf".into();
+        // The NemoChonk shape: no discovered drafter, engine rejects
+        // dspark/mtp/hybrid, suffix is available.
+        app.cap_cache.insert(
+            PathBuf::from("/m/alpha.gguf"),
+            ModelFacts {
+                dspark: crate::capabilities::Support::No,
+                mtp: crate::capabilities::Support::No,
+                hybrid: crate::capabilities::Support::No,
+                suffix: crate::capabilities::Support::Yes,
+                ..Default::default()
+            },
+        );
+        let opts = app.dropdown_options(Field::Drafter).unwrap();
+        assert_eq!(opts, vec!["auto".to_string(), "none".to_string(), "suffix".to_string()]);
+        // Discovered DFlash2 weights bring the dflash2 choice back.
+        app.cap_cache.get_mut(&PathBuf::from("/m/alpha.gguf")).unwrap().dflash2 = Some(PathBuf::from("C:\\m\\DFlash2"));
+        let opts = app.dropdown_options(Field::Drafter).unwrap();
+        assert_eq!(
+            opts,
+            ["auto", "none", "dflash2", "suffix"].into_iter().map(String::from).collect::<Vec<String>>()
+        );
+    }
+
+    #[test]
     fn plan_rejection_kv_list_narrows_kv_quant_choices() {
         let mut app = test_app();
         app.form.model_path = "/m/alpha.gguf".into();
@@ -2335,7 +2122,7 @@ mod tests {
         let mut app = test_app();
         assert_eq!(app.pane, Pane::Models);
         let mut visited = vec![app.pane];
-        for _ in 0..5 {
+        for _ in 0..4 {
             app.handle_key(key(KeyCode::Tab));
             visited.push(app.pane);
         }
@@ -2343,21 +2130,9 @@ mod tests {
         let mut sorted = labels.clone();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(sorted.len(), 6, "pane cycle did not visit all six panes: {labels:?}");
+        assert_eq!(sorted.len(), 5, "pane cycle did not visit all five panes: {labels:?}");
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.pane, Pane::Models, "cycle did not return to the first pane");
-    }
-
-    #[test]
-    fn smart_pane_ignores_navigation_keys() {
-        let mut app = test_app();
-        app.pane = Pane::Smart;
-        app.models = vec![entry("alpha"), entry("beta")];
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.selected, 0, "Smart pane must not live-select models");
-        assert!(app.editing.is_none());
-        assert!(app.dropdown.is_none());
     }
 
     #[test]

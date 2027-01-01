@@ -272,6 +272,42 @@ pub fn probe_model_facts(exe: &str, model_path: &str) -> Option<crate::capabilit
     crate::capabilities::parse_doctor_model_json(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// The engine's verdict on one speculative backend for one model:
+/// `plan --drafter <backend>` validation is headers-only and fails fast.
+/// "requested drafter unavailable" or a missing DFlash2 checkpoint is a
+/// positive `No`; reaching the memory plan (any verdict) is `Yes`; anything
+/// else is `None` (unknown).
+pub fn probe_drafter_backend(exe: &str, model_path: &str, backend: &str) -> Option<crate::capabilities::Support> {
+    use crate::capabilities::Support;
+    let out = Command::new(exe)
+        .args(["plan", model_path, "--drafter", backend, "--gpu-plan"])
+        .output()
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if text.contains("requested drafter unavailable") || text.contains("DFlash2 checkpoint unavailable") {
+        return Some(Support::No);
+    }
+    if text.contains("GPU Memory Plan:") {
+        return Some(Support::Yes);
+    }
+    None
+}
+
+/// Elicit the model's supported KV formats: request a niche format (`tq3`)
+/// the engine either accepts (no list — stays unknown) or rejects while
+/// naming every format the model supports. The rejection is the engine's own
+/// authority; nothing is guessed.
+pub fn probe_model_kv_formats(exe: &str, model_path: &str) -> Option<Vec<String>> {
+    let out = Command::new(exe)
+        .args(["plan", model_path, "--quant", "kv=tq3", "--gpu-plan"])
+        .output()
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    crate::capabilities::parse_kv_supported_list(&text)
+}
+
 pub struct RunningChild {
     pub pid: u32,
     pub started: Instant,

@@ -202,18 +202,6 @@ fn render_configure(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn render_smart(frame: &mut Frame, area: Rect, app: &App) {
-    let mut lines: Vec<Line> = app.smart_summary_lines().into_iter().map(Line::from).collect();
-    if !app.models.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from("d preflight · l preflight + launch · ! launch now"));
-    }
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(pane_block("Smart Start", app.pane == Pane::Smart)),
-        area,
-    );
-}
-
 fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
     let fields = app.visible_settings_fields();
     let selected = app.settings_index % fields.len();
@@ -358,9 +346,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         "j/k or arrows — move selection",
         "Enter / Space — open option dropdown, or type text",
         "d — dry-run: seppia plan --gpu-plan",
-        "l — preflight, then launch if feasible",
-        "! — launch now (override, no gate)",
-        "Smart Start — model summary + d/l/!; Tab for Advanced fields",
+        "l / ! — launch immediately (no safeguards)",
         "s — settings   p — profiles   r — rescan   ? — help",
         "Models: j/k / arrows live-select (Configure updates immediately)",
         "Profiles: x / Delete — delete selected profile",
@@ -449,7 +435,6 @@ fn render_middle(frame: &mut Frame, area: Rect, app: &App) {
     match app.pane {
         Pane::Settings => render_settings(frame, area, app),
         Pane::Profiles => render_profiles(frame, area, app),
-        Pane::Smart => render_smart(frame, area, app),
         _ => render_configure(frame, area, app),
     }
 }
@@ -675,29 +660,6 @@ mod tests {
         app.form.model_id = "m".repeat(100);
         let rendered = render_configure_at(&app, 20, 3);
         assert!(rendered.contains(&"m".repeat(18)), "long value was truncated instead of wrapped:\n{rendered}");
-    }
-
-    #[test]
-    fn smart_pane_renders_summary() {
-        let mut app = test_app();
-        app.pane = Pane::Smart;
-        // Deterministic form: App::new's rescan may have picked up a real
-        // home-root model whose long paths would distort the summary.
-        app.form = crate::launch::Form::default();
-        let rendered = render_full(&app, 40, 28);
-        assert!(rendered.contains("Smart Start"), "smart pane missing:\n{rendered}");
-        assert!(rendered.contains("test"), "model name missing:\n{rendered}");
-        assert!(rendered.contains("mtp=unknown"), "honest unknown missing:\n{rendered}");
-        assert!(rendered.contains("preflight"), "preflight line missing:\n{rendered}");
-    }
-
-    #[test]
-    fn smart_pane_renders_in_tiny_terminal() {
-        let mut app = test_app();
-        app.pane = Pane::Smart;
-        // Must not panic at extreme sizes; the titled block still shows.
-        let rendered = render_full(&app, 20, 8);
-        assert!(rendered.contains("Smart Start"), "smart pane missing:\n{rendered}");
     }
 
     #[test]

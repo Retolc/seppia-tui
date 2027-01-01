@@ -1,6 +1,12 @@
 # Guided Smart Start — responsive, model-aware TUI
 
-Status: draft for approval. The review decisions are incorporated below; no TUI or engine implementation has been approved or started.
+Status: superseded in part by owner direction (2027-01-01): the Smart Start pane
+and gated-launch flow were rejected as out of scope. The model-aware filtering
+they carried is implemented directly in the Configure pane instead, using engine
+probes (doctor, KV elicitation via plan rejection, drafter verdicts via
+`plan --drafter` validation) and the model's GGUF-declared context length. The
+capability-report prerequisite below still stands for dimensions the engine does
+not report; unknown remains never-hidden.
 
 ## Intent and why
 

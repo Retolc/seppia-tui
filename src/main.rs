@@ -53,10 +53,58 @@ fn print_profile(name: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
+/// Headless capability inspection: probe the engine for one model and print
+/// the facts the Configure filtering is built on. Diagnostic aid for
+/// verifying what the TUI will offer for a given model.
+fn print_model_facts(path: &str) -> io::Result<()> {
+    use seppia_tui::capabilities::{ctx_options, drafter_options, kv_options, ModelFacts, Support};
+    let settings = load_config(&config_path());
+    let exe = resolve_exe(&settings);
+    let model = std::path::Path::new(path);
+    println!("model: {path}");
+    match seppia_tui::capabilities::read_gguf_info(model) {
+        Some(info) => println!("gguf:   architecture={:?} context_length={:?}", info.architecture, info.context_length),
+        None => println!("gguf:   unreadable"),
+    }
+    let mut facts = ModelFacts::default();
+    if let Some(info) = seppia_tui::capabilities::read_gguf_info(model) {
+        facts.architecture = info.architecture;
+        facts.context_limit = info.context_length;
+    }
+    match seppia_tui::launch::probe_model_facts(&exe, path) {
+        Some(doctor) => {
+            println!("doctor: family={:?} dflash2={:?} mmproj={:?}", doctor.architecture, doctor.dflash2, doctor.mmproj);
+            facts.merge(doctor);
+        }
+        None => println!("doctor: probe failed"),
+    }
+    facts.kv_formats = seppia_tui::launch::probe_model_kv_formats(&exe, path);
+    println!("kv:     supported={:?}", facts.kv_formats);
+    for (backend, slot) in [
+        ("dspark", &mut facts.dspark),
+        ("mtp", &mut facts.mtp),
+        ("suffix", &mut facts.suffix),
+        ("hybrid", &mut facts.hybrid),
+    ] {
+        *slot = seppia_tui::launch::probe_drafter_backend(&exe, path, backend).unwrap_or(Support::Unknown);
+        println!("drafter {backend}: {slot:?}");
+    }
+    println!("--> drafter options: {:?}", drafter_options(Some(&facts)));
+    println!("--> kv options:      {:?}", kv_options(Some(&facts)));
+    println!("--> ctx options:     {:?}", ctx_options(Some(&facts)));
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--print-profile") {
         return print_profile(args.get(2).map(String::as_str));
+    }
+    if args.get(1).map(String::as_str) == Some("--print-model-facts") {
+        return match args.get(2) {
+            Some(path) => print_model_facts(path),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: seppia-tui --print-model-facts <model.gguf>")),
+        };
     }
     let settings = load_config(&config_path());
     let exe = resolve_exe(&settings);

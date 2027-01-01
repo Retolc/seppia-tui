@@ -3,7 +3,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Models,
-    Smart,
     Configure,
     Preview,
     Settings,
@@ -19,15 +18,6 @@ pub fn hints_for(pane: Pane) -> &'static [(&'static str, &'static str)] {
             ("r", "rescan"),
             ("?", "help"),
             ("q", "quit"),
-        ],
-        Pane::Smart => &[
-            ("Tab", "next pane"),
-            ("d", "preflight"),
-            ("l", "preflight + launch"),
-            ("!", "launch now"),
-            ("s", "settings"),
-            ("p", "profiles"),
-            ("q", "quit/stop"),
         ],
         Pane::Configure => &[
             ("Tab", "next pane"),
@@ -72,17 +62,9 @@ mod tests {
 
     #[test]
     fn every_pane_has_hints() {
-        for pane in [Pane::Models, Pane::Smart, Pane::Configure, Pane::Preview, Pane::Settings, Pane::Profiles] {
+        for pane in [Pane::Models, Pane::Configure, Pane::Preview, Pane::Settings, Pane::Profiles] {
             assert!(!hints_for(pane).is_empty(), "{pane:?} has no hints");
         }
-    }
-
-    #[test]
-    fn smart_hints_expose_the_gated_launch_flow() {
-        let keys: Vec<&str> = hints_for(Pane::Smart).iter().map(|(k, _)| *k).collect();
-        assert!(keys.contains(&"d"));
-        assert!(keys.contains(&"l"));
-        assert!(keys.contains(&"!"));
     }
 
     #[test]
