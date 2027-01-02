@@ -10,3 +10,6 @@ Thumbs.db
 
 # Local config (settings + saved profiles live here per plan §9, not committed)
 config.json
+
+# Session artifacts (agent scratch, logs, diffs — not part of the project)
+.superpowers/
